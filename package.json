@@ -1,6 +1,6 @@
 {
 	"name": "rabbit-encoder",
-	"version": "8.20.2",
+	"version": "8.20.3",
 	"type": "module",
 	"scripts": {
 		"dev": "bun run --watch src/index.ts",
@@ -8,7 +8,7 @@
 		"test": "bun test"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4"
+		"@types/bun": "^1.4.5"
 	},
 	"peerDependencies": {
 		"typescript": "^7.0.2"

@@ -56,6 +56,7 @@ export interface EvaluatedCandidate {
 	release: string;
 	fileName: string;
 	uploader: string;
+	translator?: string;
 	url: string;
 	downloads: number;
 	hearingImpaired: boolean;
@@ -174,6 +175,7 @@ function candidateOf(l: SubtitleListing, prior: number): EvaluatedCandidate {
 		release: l.release,
 		fileName: l.fileName,
 		uploader: l.uploader,
+		translator: l.translator,
 		url: l.url,
 		downloads: l.downloads,
 		hearingImpaired: l.hearingImpaired,
@@ -451,7 +453,7 @@ export async function searchSubtitles(opts: SubtitleSearchOptions): Promise<Subt
 			.map((l) => ({ l, traits: traitsOf(l, fileName) }))
 			.map((x) => ({ ...x, prior: priorPoints(x.traits, hi, videoFps), candidate: candidateOf(x.l, priorPoints(x.traits, hi, videoFps)) }))
 			.map((x) => {
-				const rank = preferredSourceRank(x.l.release, x.l.uploader, x.l.fileName, preferred);
+				const rank = preferredSourceRank(x.l.release, x.l.uploader, x.l.fileName, preferred, x.l.translator);
 				if (rank < preferred.length) x.candidate.preferred = rank;
 				if (otherEpisode(x.l.release || x.l.fileName, identity.season, identity.kind === "episode" ? identity.episode : undefined))
 					x.candidate.otherEpisode = true;
@@ -463,7 +465,8 @@ export async function searchSubtitles(opts: SubtitleSearchOptions): Promise<Subt
 		result.candidates = ranked.map((r) => r.candidate);
 		for (const r of ranked) {
 			session.listings.set(r.l.key, r);
-			if (r.l.foreignPartsOnly) Object.assign(r.candidate, { status: "excluded", reason: "Foreign parts only" });
+			if (r.candidate.otherEpisode) Object.assign(r.candidate, { status: "excluded", reason: "Different episode or season" });
+			else if (r.l.foreignPartsOnly) Object.assign(r.candidate, { status: "excluded", reason: "Foreign parts only" });
 			else if (r.l.machineTranslated && !allowMachine) Object.assign(r.candidate, { status: "excluded", reason: "Machine translated" });
 		}
 		if (!ranked.length) {

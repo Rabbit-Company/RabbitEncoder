@@ -121,7 +121,10 @@ function publicSearch(id: string, s: StoredSearch) {
 		...result,
 		languages: result.languages.map((l) => ({
 			...l,
-			candidates: l.candidates.map(({ syncedPath: _, ...c }) => ({ ...c, credit: candidateCredit(c.release, c.uploader, c.fileName, c.provider) })),
+			candidates: l.candidates.map(({ syncedPath: _, ...c }) => ({
+				...c,
+				credit: candidateCredit(c.release, c.uploader, c.fileName, c.provider, c.translator),
+			})),
 		})),
 	};
 }
@@ -315,6 +318,7 @@ export function registerSubtitleSearchRoutes(app: Web, config: AppConfig): void 
 						candidate.fileName,
 						credit,
 						candidate.provider,
+						candidate.translator,
 					),
 					hearingImpaired: candidate.hearingImpaired,
 					...(lang.extra ? { extra: true } : {}),

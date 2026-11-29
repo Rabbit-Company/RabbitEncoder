@@ -1,7 +1,7 @@
 import { Logger } from "../core/logger";
 import type { ProbeResult } from "../core/types";
 import { alignToReference } from "../subsearch/align";
-import { dialogueCues, mapCue, type TimeMap } from "../subsearch/cues";
+import { dialogueCues, mapCue, type SubDocument, type TimeMap } from "../subsearch/cues";
 import { buildReference } from "../subsearch/reference";
 import { measureSync } from "../subsearch/score";
 
@@ -23,13 +23,18 @@ function describe(map: TimeMap): string {
 }
 
 /**
- * Checks subtitles read from an original against the video they go into, by
- * its own subtitles or its audio. Returns the time map to apply when the
- * video was shifted, cut or sped up, null when it already fits, or an error
- * when the subtitles do not belong to it.
+ * Checks a subtitle document against the video it goes into, by its own
+ * subtitles or audio. Returns a time map, null when it already fits, or an
+ * error when the timings do not match well enough.
  */
-export async function fitTimingToVideo(srt: string, videoPath: string, probe: ProbeResult, workDir: string, signal?: AbortSignal): Promise<TimingFit> {
-	const cues = dialogueCues({ format: "srt", content: srt });
+export async function fitDocumentTimingToVideo(
+	doc: SubDocument,
+	videoPath: string,
+	probe: ProbeResult,
+	workDir: string,
+	signal?: AbortSignal,
+): Promise<TimingFit> {
+	const cues = dialogueCues(doc);
 	if (cues.length < MIN_CUES) return { ok: true, map: null, note: "too few lines to check the timing" };
 	const reference = await buildReference(videoPath, probe, workDir, signal);
 	if (!reference) return { ok: true, map: null, note: "the timing could not be checked, the video has no subtitles or audio" };
@@ -41,7 +46,7 @@ export async function fitTimingToVideo(srt: string, videoPath: string, probe: Pr
 		reference.kind,
 	);
 	const fit = quality.sync * (1 - quality.missingShare);
-	Logger.info(`[ocr] Timing against ${reference.label}: fit ${fit.toFixed(2)}, agreement ${quality.agreement.toFixed(2)}, ${describe(aligned.map)}`);
+	Logger.info(`[subtitle] Timing against ${reference.label}: fit ${fit.toFixed(2)}, agreement ${quality.agreement.toFixed(2)}, ${describe(aligned.map)}`);
 	if (fit < MIN_FIT)
 		return {
 			ok: false,
@@ -50,4 +55,8 @@ export async function fitTimingToVideo(srt: string, videoPath: string, probe: Pr
 	const { scale, pieces } = aligned.map;
 	if (scale === 1 && pieces.length === 1 && Math.abs(pieces[0]!.offsetMs) <= SHIFT_TOLERANCE_MS) return { ok: true, map: null };
 	return { ok: true, map: aligned.map, note: `shifted to fit the video (${describe(aligned.map)})` };
+}
+
+export function fitTimingToVideo(srt: string, videoPath: string, probe: ProbeResult, workDir: string, signal?: AbortSignal): Promise<TimingFit> {
+	return fitDocumentTimingToVideo({ format: "srt", content: srt }, videoPath, probe, workDir, signal);
 }

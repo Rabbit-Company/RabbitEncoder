@@ -134,9 +134,9 @@ describe("syncing to detected speech", () => {
 
 describe("releaseMatch", () => {
 	it("prefers the same group and source", () => {
-		const file = "Movie.2020.1080p.BluRay.x264-SPARKS.mkv";
-		const same = releaseMatch("Movie.2020.1080p.BluRay.x264-SPARKS", file, "SPARKS");
-		const web = releaseMatch("Movie.2020.1080p.WEB-DL.DDP5.1-NTb", file, "SPARKS");
+		const file = "Movie.2020.1080p.BluRay.x264-GROUPA.mkv";
+		const same = releaseMatch("Movie.2020.1080p.BluRay.x264-GROUPA", file, "GROUPA");
+		const web = releaseMatch("Movie.2020.1080p.WEB-DL.DDP5.1-GROUPB", file, "GROUPA");
 		expect(same).toBeGreaterThan(0.9);
 		expect(web).toBeLessThan(same - 0.4);
 	});
@@ -231,8 +231,8 @@ describe("mergeEpisodeListings", () => {
 	});
 
 	it("keeps what the series search found and only correctly named neighbours", () => {
-		const main = [listing(1, "[Hare-raws] Solo Leveling - 12 END")];
-		const series = [listing(1, "[Hare-raws] Solo Leveling - 12 END"), listing(2, "Solo.Leveling.S01E11.1080p.WEB")];
+		const main = [listing(1, "[Fable-raws] Solo Leveling - 12 END")];
+		const series = [listing(1, "[Fable-raws] Solo Leveling - 12 END"), listing(2, "Solo.Leveling.S01E11.1080p.WEB")];
 		const neighbours = [
 			listing(3, "[Crunchyroll] Ore dake Level Up na Ken - 11"),
 			listing(4, "[Crunchyroll] Ore dake Level Up na Ken - 10"),
@@ -241,5 +241,11 @@ describe("mergeEpisodeListings", () => {
 			listing(2, "Solo.Leveling.S01E11.1080p.WEB"),
 		];
 		expect(mergeEpisodeListings(main, series, neighbours, 1, 11).map((l) => l.key)).toEqual(["os-2", "os-3"]);
+	});
+
+	it("accepts a misplaced first-episode subtitle with a dot before its group", () => {
+		const good = listing(7, "Mashle - 01.[FableSubs.com]");
+		const wrongSeason = listing(8, "Mashle 2nd Season - 01 [480p]-Mock-raws");
+		expect(mergeEpisodeListings([], [], [good, wrongSeason], 1, 1).map((l) => l.key)).toEqual(["os-7"]);
 	});
 });

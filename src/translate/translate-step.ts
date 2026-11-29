@@ -223,7 +223,7 @@ async function downloadedTracks(
 		out.push({
 			file,
 			language: downloadedLanguageTag(normalizeTag(d.language)),
-			trackName: downloadedTrackName(trackType, d.release, d.uploader, d.fileName, undefined, d.provider),
+			trackName: downloadedTrackName(trackType, d.release, d.uploader, d.fileName, undefined, d.provider, d.translator),
 			trackType,
 			flagArgs: computeDownloadedFlagArgs(d.hearingImpaired, false),
 			format: styled.format,

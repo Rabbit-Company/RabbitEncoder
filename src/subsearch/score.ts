@@ -138,20 +138,31 @@ export function rateCandidate(quality: SyncQuality, traits: CandidateTraits, hi:
 
 const SEASON_EPISODE = /\bS(\d{1,2})[ ._-]?E(\d{1,4}(?:\.\d)?)(?!\d)/i;
 /** The anime style " - 07" or " - 07.5", before a bracket, a space, an extension or the end. */
-const DASH_EPISODE = /\s-\s(\d{1,4}(?:\.\d)?)(?:v\d)?(?=\s|\[|\(|\.[a-z]|$)/i;
+const DASH_EPISODE = /\s-\s(\d{1,4}(?:\.\d)?)(?:v\d)?(?=\s|\[|\(|\.(?:[a-z]|\[|\s|$)|$)/i;
 const WORD_EPISODE = /\b(?:EP?|Episode)[ ._]?(\d{1,4}(?:\.\d)?)(?![\d.])/i;
+const ORDINAL_SEASON = /\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i;
+const NAMED_SEASON = /\bseason[ ._-]?(\d{1,2})\b/i;
+
+function statedSeason(name: string): number | undefined {
+	const match = name.match(ORDINAL_SEASON) ?? name.match(NAMED_SEASON);
+	return match ? parseInt(match[1]!, 10) : undefined;
+}
 
 /** The season and episode a release name says it is for, such as 7.5 in "Show - 07.5 [CR]". */
 export function releaseEpisode(name: string): { season?: number; episode: number } | null {
 	const se = name.match(SEASON_EPISODE);
 	if (se) return { season: parseInt(se[1]!, 10), episode: parseFloat(se[2]!) };
 	const m = name.match(DASH_EPISODE) ?? name.match(WORD_EPISODE);
-	return m ? { episode: parseFloat(m[1]!) } : null;
+	if (!m) return null;
+	const season = statedSeason(name);
+	return { ...(season === undefined ? {} : { season }), episode: parseFloat(m[1]!) };
 }
 
 /** The release name gives a season or an episode other than the video's. */
 export function otherEpisode(name: string, season: number | undefined, episode: number | undefined): boolean {
 	if (episode === undefined) return false;
+	const namedSeason = statedSeason(name);
+	if (namedSeason !== undefined && season !== undefined && namedSeason !== season) return true;
 	const found = releaseEpisode(name);
 	if (!found) return false;
 	return found.episode !== episode || (found.season !== undefined && season !== undefined && found.season !== season);

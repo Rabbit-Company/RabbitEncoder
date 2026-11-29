@@ -29,6 +29,8 @@ export interface SubtitleListing {
 	hashMatch: boolean;
 	fps: number;
 	uploader: string;
+	/** Translator credited by OpenSubtitles, when its API supplies one. */
+	translator?: string;
 	url: string;
 	featureTitle: string;
 }

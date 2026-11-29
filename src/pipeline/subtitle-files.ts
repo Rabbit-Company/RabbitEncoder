@@ -345,6 +345,7 @@ export function buildSubtitleFilePlan(options: {
 				language: downloadedLanguageTag(language),
 				trackName: downloadedTrackName("full", "", "", basename(subtitlePath), credit),
 				hearingImpaired: false,
+				syncToVideo: true,
 				trackType: "full",
 			},
 		],

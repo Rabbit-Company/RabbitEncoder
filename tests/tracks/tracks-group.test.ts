@@ -42,7 +42,7 @@ describe("extractGroupFromTitle — bare title (score-gated)", () => {
 	it("accepts clearly group-like bare titles", () => {
 		expect(extractGroupFromTitle("Meadow-subs")).toBe("Meadow-subs");
 		expect(extractGroupFromTitle("SubsHop")).toBe("SubsHop");
-		expect(extractGroupFromTitle("Hare-raws")).toBe("Hare-raws");
+		expect(extractGroupFromTitle("Fable-raws")).toBe("Fable-raws");
 	});
 
 	it("picks a group-like trailing token from a bare multi-word title", () => {

@@ -171,6 +171,12 @@ function pageUrl(a: any): string {
 	return typeof a.slug === "string" && a.slug ? `https://www.opensubtitles.com/en/subtitles/${encodeURIComponent(a.slug)}` : "";
 }
 
+function translatorName(value: unknown): string {
+	if (typeof value === "string") return value.trim();
+	if (value && typeof value === "object" && "name" in value && typeof value.name === "string") return value.name.trim();
+	return "";
+}
+
 function listing(item: any): SubtitleListing[] {
 	const a = item?.attributes ?? {};
 	const files: any[] = Array.isArray(a.files) ? a.files : [];
@@ -189,6 +195,7 @@ function listing(item: any): SubtitleListing[] {
 		hashMatch: !!a.moviehash_match,
 		fps: Number(a.fps ?? 0) || 0,
 		uploader: String(a.uploader?.name ?? ""),
+		translator: translatorName(a.translator),
 		url: pageUrl(a),
 		featureTitle: String(a.feature_details?.movie_name ?? a.feature_details?.title ?? ""),
 	}));

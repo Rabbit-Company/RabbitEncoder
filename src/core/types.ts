@@ -660,13 +660,15 @@ export type HdrStaticAction = "keep" | "remove" | "set";
 export type HdrMasteringPrimaries = "p3" | "bt2020";
 
 /** Changes to the HDR metadata of an AV1 MKV, made without re-encoding and written over the file. */
-/** A subtitle file, already synced, to add to a video as a new track. */
+/** A subtitle file to add to a video as a new track. */
 export interface SubtitleAddTrack {
 	file: string;
 	/** MKV language tag. */
 	language: string;
 	trackName: string;
 	hearingImpaired: boolean;
+	/** Local subtitle file whose timing must be checked against the target video before muxing. */
+	syncToVideo?: boolean;
 	/** One of the most used languages, which is never made the default track. */
 	extra?: boolean;
 	/** Kind of subtitle, for styling and naming. Defaults to full, or SDH when hearing impaired. */
@@ -691,7 +693,7 @@ export interface SubtitleOcrRequest {
 	removePictures?: boolean;
 }
 
-/** Adds downloaded subtitles to a video without touching its other tracks. */
+/** Adds subtitle files to a video without touching its other tracks. */
 export interface SubtitleAddPlan {
 	targetPath: string;
 	/** Folder holding the files of `tracks` and `fonts`, removed once the job ends. */

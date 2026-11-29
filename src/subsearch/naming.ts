@@ -4,6 +4,7 @@ import { PROVIDER_NAMES, type SubtitleProvider } from "./listing";
 
 /** Endings of a release name that are not a group: languages, formats and the halves of tags such as WEB-DL. */
 const NOT_GROUP = /^(?:dl|rip|web|hd|sd|uhd|hdr|sdr|dv|x264|x265|h264|h265|hevc|avc|aac|ac3|eac3|ddp|dts|flac|opus|srt|ass|sub|subs|forced|hi|sdh|cc)$/i;
+const RESOLUTION = /^(?:\d{3,4}[pi]|4k|8k)$/i;
 const LANGUAGE_SUFFIX = /(?:[._ ](?:[a-z]{2,3}|[a-z]{2}-[a-z]{2}|forced|sdh|hi|cc|srt|ass|vtt|sub))+$/i;
 /** Uploaders that name nobody. */
 const NO_UPLOADER = /^(?:os-auto|anonymous|)$/i;
@@ -11,22 +12,23 @@ const NO_UPLOADER = /^(?:os-auto|anonymous|)$/i;
 /** The group of a scene release name, from its trailing "-Group". */
 export function sceneGroup(release: string): string | null {
 	const stem = release.trim().replace(LANGUAGE_SUFFIX, "");
-	const m = stem.match(/-([A-Za-z0-9]{2,24})$/);
-	return m && !NOT_GROUP.test(m[1]!) ? m[1]! : null;
+	const m = stem.match(/-([A-Za-z0-9][A-Za-z0-9-]{1,23})$/);
+	return m && !NOT_GROUP.test(m[1]!) && !RESOLUTION.test(m[1]!) ? m[1]! : null;
 }
 
 /**
  * What a downloaded subtitle's track name credits, the way native tracks
- * credit their source or group: the streaming source in the release name,
- * its fansub or scene group, the uploader, or the site it came from when
- * nothing names anyone.
+ * credit their source or group: an explicitly credited translator, then the
+ * streaming source or group in the release name, uploader, or provider.
  */
-export function downloadedSubtitleCredit(release: string, uploader: string, provider: SubtitleProvider = "opensubtitles"): string {
+export function downloadedSubtitleCredit(release: string, uploader: string, provider: SubtitleProvider = "opensubtitles", translator = ""): string {
+	if (translator.trim() && !NO_UPLOADER.test(translator.trim())) return translator.trim();
 	const source = extractSourceTag(release);
 	if (source) return source;
 	// The bracket parser falls back to the whole name, which is no group.
-	const bracketed = extractGroupFromTitle(release);
-	if (bracketed && (release.includes(`[${bracketed}]`) || release.includes(`(${bracketed})`))) return bracketed;
+	const withoutResolutionBrackets = release.replace(/[\[(]\s*(?:\d{3,4}[pi]|4k|8k)\s*[\])]/gi, " ");
+	const bracketed = extractGroupFromTitle(withoutResolutionBrackets);
+	if (bracketed && (withoutResolutionBrackets.includes(`[${bracketed}]`) || withoutResolutionBrackets.includes(`(${bracketed})`))) return bracketed;
 	const scene = sceneGroup(release);
 	if (scene) return scene;
 	if (!NO_UPLOADER.test(uploader.trim())) return uploader.trim();
@@ -48,8 +50,8 @@ function releaseName(release: string, fileName: string): string {
 }
 
 /** The credit of a candidate, as its track name would show it. */
-export function candidateCredit(release: string, uploader: string, fileName = "", provider?: SubtitleProvider): string {
-	return downloadedSubtitleCredit(releaseName(release, fileName), uploader, provider);
+export function candidateCredit(release: string, uploader: string, fileName = "", provider?: SubtitleProvider, translator = ""): string {
+	return downloadedSubtitleCredit(releaseName(release, fileName), uploader, provider, translator);
 }
 
 /**
@@ -58,11 +60,11 @@ export function candidateCredit(release: string, uploader: string, fileName = ""
  * so CR also finds "Crunchyroll". Any other entry matches a group named
  * anywhere in the release name, or the credit.
  */
-export function preferredSourceRank(release: string, uploader: string, fileName: string, preferred: string[]): number {
+export function preferredSourceRank(release: string, uploader: string, fileName: string, preferred: string[], translator = ""): number {
 	if (!preferred.length) return 0;
 	const name = releaseName(release, fileName);
 	const source = extractSourceTag(name)?.toLowerCase();
-	const credit = candidateCredit(release, uploader, fileName).toLowerCase();
+	const credit = candidateCredit(release, uploader, fileName, undefined, translator).toLowerCase();
 	const words = new Set(
 		name
 			.toLowerCase()
@@ -100,7 +102,8 @@ export function downloadedTrackName(
 	fileName = "",
 	credit?: string,
 	provider?: SubtitleProvider,
+	translator = "",
 ): string {
 	const name = releaseName(release, fileName);
-	return buildSubtitleTrackName(type, name, credit?.trim() || downloadedSubtitleCredit(name, uploader, provider));
+	return buildSubtitleTrackName(type, name, credit?.trim() || downloadedSubtitleCredit(name, uploader, provider, translator));
 }

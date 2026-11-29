@@ -7,7 +7,8 @@ import { getDefaultJobSettings } from "../../src/core/config";
 import { run } from "../../src/core/process";
 import type { AppConfig, Job, JobSettings } from "../../src/core/types";
 import { registerSubtitleFileRoutes } from "../../src/api/subtitle-files";
-import { runSubtitleAddJob } from "../../src/pipeline/subtitle-add";
+import { alignImportedSubtitle, runSubtitleAddJob } from "../../src/pipeline/subtitle-add";
+import { dialogueCues, type Interval } from "../../src/subsearch/cues";
 import { identifyMatroska } from "../../src/pipeline/repair";
 import {
 	assFontSpellings,
@@ -40,15 +41,15 @@ const settings = (restyle: boolean): JobSettings => ({
 
 describe("subtitle file import", () => {
 	test("reads the language and credit from fansub folder and file names", () => {
-		const kirion = Array.from({ length: 3 }, (_, i) => `/subs/[Kirion] Kemono no Souja Erin - 0${i + 1} (BD 720p x264 AAC).ass`);
-		const folder = "/Subs/Kogarasi & Exmel & DJATOM & drauglin [Rus]";
+		const kirion = Array.from({ length: 3 }, (_, i) => `/subs/[MockFansubs] Kemono no Souja Erin - 0${i + 1} (BD 720p x264 AAC).ass`);
+		const folder = "/Subs/FolderGroup & Exmel & DJATOM & drauglin [Rus]";
 		expect(guessSubtitleLanguage(kirion, folder)).toBe("ru");
-		expect(subtitleFolderCredit(folder)).toBe("Kogarasi & Exmel & DJATOM & drauglin");
+		expect(subtitleFolderCredit(folder)).toBe("FolderGroup & Exmel & DJATOM & drauglin");
 		expect(guessSubtitleLanguage(["/s/Show - 01.pt-BR.ass", "/s/Show - 02.pt-BR.ass"], "/s/Subs")).toBe("pt-BR");
 		expect(guessSubtitleLanguage(kirion, "/Subs/Group")).toBeNull();
 		expect(guessSubtitleLanguage(kirion, "/Subs/Group [Rus Eng]")).toBeNull();
 		for (const generic of ["/x/Subs", "/x/Russian", "/x/[Rus]", "/x/Fonts"]) expect(subtitleFolderCredit(generic)).toBe("");
-		expect(subtitleFolderCredit("/x/[Kirion] [Rus]")).toBe("Kirion");
+		expect(subtitleFolderCredit("/x/[MockFansubs] [Rus]")).toBe("MockFansubs");
 	});
 
 	test("keeps the spelling of fonts from styles and overrides", () => {
@@ -122,6 +123,70 @@ const LIBERATION_MONO = "/usr/share/fonts/liberation-mono-fonts/LiberationMono-R
 const hasTools = ["ffmpeg", "mkvmerge", "mkvextract", "fc-scan"].every((tool) => Bun.which(tool)) && existsSync(LIBERATION) && existsSync(LIBERATION_MONO);
 
 (hasTools ? test : test.skip)(
+	"realigns imported SRT and ASS subtitles against the video's reference",
+	async () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-subfiles-sync-"));
+		try {
+			const cues: Interval[] = [];
+			let at = 2500;
+			for (let i = 0; i < 90; i++) {
+				cues.push({ startMs: at, endMs: at + 700 + ((i * 37) % 500) });
+				at += 1600 + ((i * 113) % 1800);
+			}
+			const stamp = (ms: number) =>
+				`${String(Math.floor(ms / 3_600_000)).padStart(2, "0")}:${String(Math.floor(ms / 60_000) % 60).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")},${String(ms % 1000).padStart(3, "0")}`;
+			const srt = (shift: number) => cues.map((cue, i) => `${i + 1}\n${stamp(cue.startMs + shift)} --> ${stamp(cue.endMs + shift)}\nLine ${i}\n`).join("\n");
+			const reference = join(root, "reference.srt");
+			writeFileSync(reference, srt(0));
+			const video = join(root, "Show.S01E01.mkv");
+			const duration = String(Math.ceil(at / 1000) + 3);
+			const base = join(root, "base.mkv");
+			const encoded = await run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", `color=c=black:s=32x32:r=1:d=${duration}`, "-c:v", "ffv1", base]);
+			if (encoded.code) throw new Error(encoded.stderr);
+			const muxed = await run(["mkvmerge", "-q", "-o", video, base, "--language", "0:eng", reference]);
+			if (muxed.code > 1) throw new Error(muxed.stderr);
+			const source = join(root, "shifted.srt");
+			writeFileSync(source, srt(2200));
+			const plan = buildSubtitleFilePlan({
+				targetPath: video,
+				subtitlePath: source,
+				language: "fr",
+				credit: "ExampleGroup",
+				fonts: [],
+				settings: settings(false),
+				workDir: join(root, "work"),
+			});
+			expect(plan.tracks[0]!.syncToVideo).toBe(true);
+			const alignedSrt = await alignImportedSubtitle(plan.tracks[0]!, video, root, 0);
+			expect(alignedSrt.note).toContain("shifted to fit");
+			expect(
+				Math.abs(dialogueCues({ format: "srt", content: readFileSync(alignedSrt.track.file, "utf-8") })[0]!.startMs - cues[0]!.startMs),
+			).toBeLessThanOrEqual(20);
+			const assStamp = (ms: number) => stamp(ms).replace(",", ".").slice(1, -1);
+			const events = cues.map((cue, i) => `Dialogue: 0,${assStamp(cue.startMs + 2200)},${assStamp(cue.endMs + 2200)},Default,,0,0,0,,Line ${i}`);
+			const assFile = join(root, "shifted.ass");
+			writeFileSync(assFile, ass([["Default", "Liberation Sans"]], events));
+			const alignedAss = await alignImportedSubtitle({ ...plan.tracks[0]!, file: assFile }, video, root, 1);
+			const assText = readFileSync(alignedAss.track.file, "utf-8");
+			expect(assText).toContain("Style: Default,Liberation Sans");
+			expect(Math.abs(dialogueCues({ format: "ass", content: assText })[0]!.startMs - cues[0]!.startMs)).toBeLessThanOrEqual(30);
+			const unrelated = join(root, "unrelated.srt");
+			let otherAt = 3000;
+			const otherCues = cues.map((_, i) => {
+				const cue = { startMs: otherAt, endMs: otherAt + 500 + ((i * 71) % 500) };
+				otherAt += 1100 + ((i * 677) % 3200);
+				return cue;
+			});
+			writeFileSync(unrelated, otherCues.map((cue, i) => `${i + 1}\n${stamp(cue.startMs)} --> ${stamp(cue.endMs)}\nOther ${i}\n`).join("\n"));
+			await expect(alignImportedSubtitle({ ...plan.tracks[0]!, file: unrelated }, video, root, 2)).rejects.toThrow("do not match the video's timing");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	60_000,
+);
+
+(hasTools ? test : test.skip)(
 	"adds a folder of subtitles to their episodes with the fonts each one lacks",
 	async () => {
 		const root = mkdtempSync(join(tmpdir(), "rabbit-subfiles-"));
@@ -131,7 +196,7 @@ const hasTools = ["ffmpeg", "mkvmerge", "mkvextract", "fc-scan"].every((tool) =>
 		};
 		try {
 			const videos = join(root, "Season 01");
-			const subs = join(root, "Release", "Subs", "Kogarasi [Rus]");
+			const subs = join(root, "Release", "Subs", "FolderGroup [Rus]");
 			mkdirSync(videos, { recursive: true });
 			mkdirSync(subs, { recursive: true });
 			mkdirSync(join(root, "Release", "Fonts"));
@@ -173,7 +238,7 @@ const hasTools = ["ffmpeg", "mkvmerge", "mkvextract", "fc-scan"].every((tool) =>
 					LIBERATION,
 				]);
 				writeFileSync(
-					join(subs, `[Kirion] Show - ${ep} (BD 720p).ass`),
+					join(subs, `[MockFansubs] Show - ${ep} (BD 720p).ass`),
 					ass(
 						[
 							["Default", "Liberation Sans"],
@@ -192,10 +257,10 @@ const hasTools = ["ffmpeg", "mkvmerge", "mkvextract", "fc-scan"].every((tool) =>
 				tempDir: join(root, "scan"),
 			});
 			expect(scan.pairs.map((p) => [p.targetName, p.sourceName, p.method, p.existingLanguages])).toEqual([
-				["Show - S01E01.mkv", "[Kirion] Show - 01 (BD 720p).ass", "episode", ["en"]],
-				["Show - S01E02.mkv", "[Kirion] Show - 02 (BD 720p).ass", "episode", ["en"]],
+				["Show - S01E01.mkv", "[MockFansubs] Show - 01 (BD 720p).ass", "episode", ["en"]],
+				["Show - S01E02.mkv", "[MockFansubs] Show - 02 (BD 720p).ass", "episode", ["en"]],
 			]);
-			expect([scan.language, scan.credit]).toEqual(["ru", "Kogarasi"]);
+			expect([scan.language, scan.credit]).toEqual(["ru", "FolderGroup"]);
 			expect(scan.folderFonts.map((f) => f.fileName)).toEqual(["LiberationMono-Regular.ttf"]);
 			expect(scan.fonts.map((f) => [f.name, f.status])).toEqual([
 				["Liberation Mono", "folder"],
@@ -237,7 +302,7 @@ const hasTools = ["ffmpeg", "mkvmerge", "mkvextract", "fc-scan"].every((tool) =>
 			const subtitles = (result.tracks ?? []).filter((t) => t.type === "subtitles");
 			expect(subtitles.map((t) => [t.properties.language_ietf, t.properties.track_name])).toEqual([
 				["en", undefined],
-				["ru", "Full Subtitles [Kogarasi]"],
+				["ru", "Full Subtitles [FolderGroup]"],
 			]);
 			expect((result.attachments ?? []).map((a) => a.file_name).sort()).toEqual(["LiberationMono-Regular.ttf", "LiberationSans-Regular.ttf"]);
 			expect(existsSync(plan.workDir)).toBe(false);

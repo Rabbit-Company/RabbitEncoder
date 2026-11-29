@@ -160,7 +160,7 @@ describe("buildReleaseRepairPlan", () => {
 		sub("en", "Full Subtitles [YURASUKA]", { isDefault: true }),
 		sub("en", "Signs & Songs [YURASUKA]", { isForced: true }),
 	]);
-	const hare = file("/hare/[Hare-raws] Show - 01 [1080p CR WEB-DL].mkv", [sub("en", "English"), sub("de", "Deutsch")]);
+	const hare = file("/hare/[Fable-raws] Show - 01 [1080p CR WEB-DL].mkv", [sub("en", "English"), sub("de", "Deutsch")]);
 	const warren = file("/warren/Show.S01E01.1080p.NF.WEB-DL-WARRN.mkv", [sub("it", "Italian"), sub("de", "German")]);
 
 	it("adds each language from its release, after the encode's own tracks in language order", () => {
@@ -188,7 +188,7 @@ describe("buildReleaseRepairPlan", () => {
 	});
 
 	it("has nothing to do when the target lacks nothing", () => {
-		expect(buildReleaseRepairPlan(hare, planReleaseSubtitles(hare, [file("/x/[Hare-raws] x.mkv", [sub("de", "Deutsch")])], options), bridge)).toBeNull();
+		expect(buildReleaseRepairPlan(hare, planReleaseSubtitles(hare, [file("/x/[Fable-raws] x.mkv", [sub("de", "Deutsch")])], options), bridge)).toBeNull();
 	});
 });
 
@@ -211,7 +211,7 @@ describe("buildReleaseRepairPlan", () => {
 		};
 		const names = {
 			target: "Show - S01E01 [AV1]-Rabbit.mkv",
-			hare: "[Hare-raws] Show - 01 [1080p CR WEB-DL AVC AAC][MultiSub].mkv",
+			hare: "[Fable-raws] Show - 01 [1080p CR WEB-DL AVC AAC][MultiSub].mkv",
 			warren: "Show.S01E01.1080p.NF.WEB-DL.DDP2.0.H.264-WARRN.mkv",
 		};
 		const subs = {
@@ -259,7 +259,7 @@ describe("buildReleaseRepairPlan", () => {
 		const job = await repair(await makeFiles([]));
 		expect(job.error).toBeUndefined();
 		expect(job.status).toBe("done");
-		expect(job.steps[1]!.detail).toContain("[Hare-raws]");
+		expect(job.steps[1]!.detail).toContain("[Fable-raws]");
 		expect(job.steps[1]!.detail).toContain("WARRN");
 		const output = job.outputFilename!;
 		const german = dialogueCues({ format: "srt", content: await extractSubtitle(output, 1, ".srt", root) });

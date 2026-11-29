@@ -86,13 +86,13 @@ describe("pairRepairFiles", () => {
 
 	test("pairs a season with a release numbered across seasons by the offset its episodes agree on", () => {
 		const season2 = ["/enc/Show - S02E01.mkv", "/enc/Show - S02E02.mkv", "/enc/Show - S02E04.mkv"];
-		const sources = ["/src/[Hare-raws] Show - 13 [1080p].mkv", "/src/[Hare-raws] Show - 14 [1080p].mkv", "/src/[Hare-raws] Show - 16 [1080p].mkv"];
+		const sources = ["/src/[Fable-raws] Show - 13 [1080p].mkv", "/src/[Fable-raws] Show - 14 [1080p].mkv", "/src/[Fable-raws] Show - 16 [1080p].mkv"];
 		const { pairs, unmatchedSources } = pairRepairFiles(season2, sources);
 
 		expect(pairs.map((pair) => [pair.targetName, pair.sourceName, pair.method, pair.offset])).toEqual([
-			["Show - S02E01.mkv", "[Hare-raws] Show - 13 [1080p].mkv", "absolute", 12],
-			["Show - S02E02.mkv", "[Hare-raws] Show - 14 [1080p].mkv", "absolute", 12],
-			["Show - S02E04.mkv", "[Hare-raws] Show - 16 [1080p].mkv", "absolute", 12],
+			["Show - S02E01.mkv", "[Fable-raws] Show - 13 [1080p].mkv", "absolute", 12],
+			["Show - S02E02.mkv", "[Fable-raws] Show - 14 [1080p].mkv", "absolute", 12],
+			["Show - S02E04.mkv", "[Fable-raws] Show - 16 [1080p].mkv", "absolute", 12],
 		]);
 		expect(unmatchedSources).toEqual([]);
 	});

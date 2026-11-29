@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { basename, extname, join, parse as parsePath } from "path";
 import type { AppConfig, Job, JobStep, SubtitleAddPlan, SubtitleAddTrack, SubtitleStreamInfo } from "../core/types";
 import { Logger } from "../core/logger";
@@ -7,8 +7,9 @@ import { buildSubtitleTrackName, detectSubtitleTrackType, sanitizeLanguageTag } 
 import { ocrPgsTrack, PGS_CODEC, pictureTrackFlagArgs, unreadPictureTracks } from "../ocr/ocr";
 import { resolveTranslateLang } from "../translate/translate-languages";
 import { probeFile } from "./probe";
-import { fitTimingToVideo } from "../ocr/fit-timing";
+import { fitDocumentTimingToVideo, fitTimingToVideo } from "../ocr/fit-timing";
 import { IDENTITY_MAP, retimeDocument, type TimeMap } from "../subsearch/cues";
+import { decodeSubtitleBytes, toSubDocument } from "../subsearch/formats";
 import { finalizeOutput } from "./output";
 import { mkvtoolnixProgress } from "./prepare-progress";
 import { identifyMatroska } from "./repair";
@@ -27,6 +28,25 @@ export function describeSubtitleAddPlan(plan: SubtitleAddPlan): string {
 		return `Reading ${which} with OCR`;
 	}
 	return `Adding ${plan.tracks.map((t) => t.language).join(", ")} subtitles`;
+}
+
+/** Check and realign one imported subtitle file, preserving ASS styles and override tags. */
+export async function alignImportedSubtitle(
+	track: SubtitleAddTrack,
+	targetPath: string,
+	tempDir: string,
+	index: number,
+	signal?: AbortSignal,
+): Promise<{ track: SubtitleAddTrack; note?: string }> {
+	const probe = await probeFile(targetPath);
+	const text = decodeSubtitleBytes(readFileSync(track.file), track.language);
+	const doc = toSubDocument(text, track.file, probe.videoDisplayFps || probe.videoStreamFps || 0);
+	if (!doc) throw new Error(`${basename(track.file)} is not a readable subtitle file`);
+	const fit = await fitDocumentTimingToVideo(doc, targetPath, probe, tempDir, signal);
+	if (!fit.ok) throw new Error(`${basename(track.file)}: ${fit.error}`);
+	const file = join(tempDir, `imported_${index}.${doc.format}`);
+	writeFileSync(file, fit.map ? retimeDocument(doc, fit.map, (probe.duration || 0) * 1000).content : doc.content, "utf-8");
+	return { track: { ...track, file }, note: fit.note };
 }
 
 /**
@@ -107,7 +127,7 @@ async function readPictureTracks(
 }
 
 /**
- * Appends downloaded subtitles to a video with mkvmerge, which copies every
+ * Appends subtitles to a video with mkvmerge, which copies every
  * other track, attachment, chapter and tag unchanged, then replaces the video.
  */
 export async function runSubtitleAddJob(job: Job, config: AppConfig, updateJob: (partial: Partial<Job>) => void, signal?: AbortSignal): Promise<void> {
@@ -158,6 +178,24 @@ export async function runSubtitleAddJob(job: Job, config: AppConfig, updateJob: 
 			setStep(S_READ, { status: "done", progress: 100, detail: `Read ${result.tracks.length} track(s)${result.note ? `, ${result.note}` : ""}` });
 			tracks = [...tracks, ...result.tracks];
 			if (plan.ocr.removePictures) removed = result.read;
+		}
+		if (tracks.some((track) => track.syncToVideo)) {
+			setStep(S_MUX, { status: "active", progress: 0, detail: "Checking subtitle timing" });
+			updateJob({ status: "muxing" });
+			const aligned: SubtitleAddTrack[] = [];
+			for (const [index, track] of tracks.entries()) {
+				if (!track.syncToVideo) {
+					aligned.push(track);
+					continue;
+				}
+				const result = await alignImportedSubtitle(track, plan.targetPath, tempDir, index, signal);
+				aligned.push(result.track);
+				if (result.note) {
+					Logger.info(`[subtitle] ${basename(plan.targetPath)}: ${result.note}`);
+					if (result.note.startsWith("too few") || result.note.startsWith("the timing could not")) updateJob({ warning: result.note });
+				}
+			}
+			tracks = aligned;
 		}
 
 		// One default per language: the video keeps its own tracks, without the picture tracks this job removes.

@@ -45,7 +45,7 @@ describe("releaseLanguageKey", () => {
 describe("releaseCredit", () => {
 	it("credits the track name first, then the release's source, then its group", () => {
 		expect(releaseCredit("Full Subtitles [CrappySubs]", "x.mkv")).toBe("CrappySubs");
-		expect(releaseCredit("English", "[Hare-raws] Show - 01 [1080p CR WEB-DL AVC AAC][MultiSub][ABCD1234].mkv")).toBe("CR");
+		expect(releaseCredit("English", "[Fable-raws] Show - 01 [1080p CR WEB-DL AVC AAC][MultiSub][ABCD1234].mkv")).toBe("CR");
 		expect(releaseCredit("", "Show.S01E01.1080p.NF.WEB-DL.DDP2.0.H.264-WARRN.mkv")).toBe("NF");
 		expect(releaseCredit("SDH Dubtitles (AMZN)", "Show.S03E01.1080p.BluRay.Opus.2.0.x265-YURASUKA.mkv")).toBe("AMZN");
 		expect(releaseCredit("English", "Show.S03E01.1080p.BluRay.Opus.2.0.x265-YURASUKA.mkv")).toBe("YURASUKA");
@@ -86,7 +86,7 @@ const target = file("/enc/Show - S01E01 [AV1]-Rabbit.mkv", [
 	sub("en", "Full Subtitles [CrappySubs]", "S_TEXT/ASS", { isDefault: true }),
 	sub("en", "Signs & Songs [CrappySubs]", "S_TEXT/ASS", { isForced: true }),
 ]);
-const hare = file("/hare/[Hare-raws] Show - 01 [1080p CR WEB-DL AVC AAC][MultiSub][ABCD1234].mkv", [
+const hare = file("/hare/[Fable-raws] Show - 01 [1080p CR WEB-DL AVC AAC][MultiSub][ABCD1234].mkv", [
 	sub("en", "English"),
 	sub("de", "Deutsch"),
 	sub("es-419", "Español (América Latina)"),
@@ -203,7 +203,7 @@ describe("planReleaseSubtitles", () => {
 		// A target track from a preferred source stays.
 		const crTarget = file("/enc/x.mkv", [sub("en", "Full Subtitles [CR]")]);
 		expect(
-			planReleaseSubtitles(crTarget, [warren, file("/src/[Hare-raws] x [CR].mkv", [sub("en", "English")])], { ...options, replaceWorse: true }).removals,
+			planReleaseSubtitles(crTarget, [warren, file("/src/[Fable-raws] x [CR].mkv", [sub("en", "English")])], { ...options, replaceWorse: true }).removals,
 		).toEqual([]);
 	});
 
@@ -284,20 +284,20 @@ const hasTools = ["mkvmerge"].every((tool) => Bun.which(tool));
 		for (const dir of ["enc", "hare", "warren"]) mkdirSync(join(root, dir));
 		await make(join(root, "enc", "Show - S01E01 [AV1]-Rabbit.mkv"), [["en", "Full Subtitles [CR]"]]);
 		await make(join(root, "enc", "Show - S01E02 [AV1]-Rabbit.mkv"), [["en", "Full Subtitles [CR]"]]);
-		await make(join(root, "hare", "[Hare-raws] Show - 01 [1080p CR WEB-DL][ABCD1234].mkv"), [
+		await make(join(root, "hare", "[Fable-raws] Show - 01 [1080p CR WEB-DL][ABCD1234].mkv"), [
 			["en", "English"],
 			["de", "Deutsch"],
 		]);
-		await make(join(root, "hare", "[Hare-raws] Show - 02 [1080p CR WEB-DL][ABCD1235].mkv"), [["en", "English"]]);
-		await make(join(root, "hare", "[Hare-raws] Show - 03 [1080p CR WEB-DL][ABCD1236].mkv"), [["en", "English"]]);
+		await make(join(root, "hare", "[Fable-raws] Show - 02 [1080p CR WEB-DL][ABCD1235].mkv"), [["en", "English"]]);
+		await make(join(root, "hare", "[Fable-raws] Show - 03 [1080p CR WEB-DL][ABCD1236].mkv"), [["en", "English"]]);
 		await make(join(root, "warren", "Show.S01E02.1080p.NF.WEB-DL-WARRN.mkv"), [["it", "Italian"]]);
 
 		const targets = [join(root, "enc", "Show - S01E01 [AV1]-Rabbit.mkv"), join(root, "enc", "Show - S01E02 [AV1]-Rabbit.mkv")];
 		const scan = await scanReleaseSubtitles({ targets, sourceDirs: [join(root, "hare"), join(root, "warren")], options });
-		expect(scan.unmatchedSources.map((p) => p.split("/").pop())).toEqual(["[Hare-raws] Show - 03 [1080p CR WEB-DL][ABCD1236].mkv"]);
+		expect(scan.unmatchedSources.map((p) => p.split("/").pop())).toEqual(["[Fable-raws] Show - 03 [1080p CR WEB-DL][ABCD1236].mkv"]);
 		expect(scan.columns.map((c) => c.key)).toEqual(["en:full", "de:full", "it:full"]);
 		const [first, second] = scan.rows;
-		expect(first!.sources.map((s) => [s.name, s.method])).toEqual([["[Hare-raws] Show - 01 [1080p CR WEB-DL][ABCD1234].mkv", "episode"]]);
+		expect(first!.sources.map((s) => [s.name, s.method])).toEqual([["[Fable-raws] Show - 01 [1080p CR WEB-DL][ABCD1234].mkv", "episode"]]);
 		expect(first!.cells.map((c) => c.action)).toEqual(["keep", "add", "missing"]);
 		expect(second!.sources).toHaveLength(2);
 		expect(second!.cells.map((c) => c.action)).toEqual(["keep", "missing", "add"]);
@@ -320,19 +320,19 @@ const hasTools = ["mkvmerge"].every((tool) => Bun.which(tool));
 		for (const dir of ["enc", "season", "series"]) mkdirSync(join(root, dir));
 		const targets = [join(root, "enc", "Show - S02E01.mkv"), join(root, "enc", "Show - S02E02.mkv")];
 		for (const target of targets) await make(target, "en");
-		for (const n of [13, 14]) await make(join(root, "season", `[Hare-raws] Show - ${n} [1080p CR WEB-DL].mkv`), "de");
-		for (let n = 1; n <= 24; n++) await make(join(root, "series", `[Hare-raws] Show - ${String(n).padStart(2, "0")} [1080p CR WEB-DL].mkv`), "it");
+		for (const n of [13, 14]) await make(join(root, "season", `[Fable-raws] Show - ${n} [1080p CR WEB-DL].mkv`), "de");
+		for (let n = 1; n <= 24; n++) await make(join(root, "series", `[Fable-raws] Show - ${String(n).padStart(2, "0")} [1080p CR WEB-DL].mkv`), "it");
 
 		const auto = await scanReleaseSubtitles({ targets, sourceDirs: [join(root, "season"), join(root, "series")], options });
 		expect(auto.rows.map((row) => row.sources.map((s) => [s.name, s.method, s.offset]))).toEqual([
-			[["[Hare-raws] Show - 13 [1080p CR WEB-DL].mkv", "absolute", 12]],
-			[["[Hare-raws] Show - 14 [1080p CR WEB-DL].mkv", "absolute", 12]],
+			[["[Fable-raws] Show - 13 [1080p CR WEB-DL].mkv", "absolute", 12]],
+			[["[Fable-raws] Show - 14 [1080p CR WEB-DL].mkv", "absolute", 12]],
 		]);
 
 		const given = await scanReleaseSubtitles({ targets, sourceDirs: [{ path: join(root, "series"), offset: 12 }], options });
 		expect(given.rows.map((row) => row.sources.map((s) => s.name))).toEqual([
-			["[Hare-raws] Show - 13 [1080p CR WEB-DL].mkv"],
-			["[Hare-raws] Show - 14 [1080p CR WEB-DL].mkv"],
+			["[Fable-raws] Show - 13 [1080p CR WEB-DL].mkv"],
+			["[Fable-raws] Show - 14 [1080p CR WEB-DL].mkv"],
 		]);
 		expect(given.rows[0]!.additions.map((a) => a.key)).toEqual(["it:full"]);
 	}, 30_000);

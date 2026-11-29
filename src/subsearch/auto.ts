@@ -16,6 +16,7 @@ export interface DownloadedSubtitle {
 	rating: number;
 	release: string;
 	uploader: string;
+	translator?: string;
 	fileName: string;
 	provider: SubtitleProvider;
 	/** One of the most used languages added on top of the target languages. */
@@ -82,6 +83,7 @@ export async function downloadMissingSubtitles(p: DownloadMissingParams): Promis
 				rating: best.rating!,
 				release: best.release,
 				uploader: best.uploader,
+				translator: best.translator,
 				fileName: best.fileName,
 				provider: best.provider,
 				...(lang.extra ? { extra: true } : {}),
