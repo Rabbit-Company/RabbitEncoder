@@ -91,7 +91,6 @@ COMMON_FLAGS=(
   --enable-nonfree
   --enable-openal
   --enable-opencl
-  --enable-opengl
   --enable-openssl
   --enable-pthreads
   --enable-shared

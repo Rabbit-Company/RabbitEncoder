@@ -84,6 +84,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libdavs2-16 \
 	libdc1394-25 \
 	libdrm2 \
+	libdovi3 \
 	libdvdnav4 \
 	libdvdread8t64 \
 	libfdk-aac2 \
@@ -104,6 +105,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libjxl0.11 \
 	libklvanc0 \
 	libkvazaar7 \
+	liblcms2-2 \
 	libmp3lame0 \
 	libmysofa1 \
 	libopencore-amrnb0 \
@@ -112,7 +114,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libopenjp2-7 \
 	libopenmpt0t64 \
 	libopus0 \
-	libplacebo360 \
+	libplacebo387 \
 	libpulse0 \
 	librabbitmq4 \
 	librist4 \
@@ -125,8 +127,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libspeex1 \
 	libsrt1.5-openssl \
 	libsvtav1enc4 \
+	libstdc++6 \
 	libtesseract5 \
 	libtwolame0 \
+	libunwind8 \
 	libva2 \
 	libvdpau1 \
 	libvidstab1.2 \
@@ -227,9 +231,9 @@ RUN mkdir -p /opt/binaries/x86_64_v2 /opt/binaries/x86_64_v3 /opt/binaries/x86_6
  && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v2/SVT-AV1-Tritium" -o /opt/binaries/x86_64_v2/SVT-AV1-Tritium \
  && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v3/SVT-AV1-Tritium" -o /opt/binaries/x86_64_v3/SVT-AV1-Tritium \
  && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v4/SVT-AV1-Tritium" -o /opt/binaries/x86_64_v4/SVT-AV1-Tritium \
- && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v2/ffmpeg.tar.zst" -o /opt/binaries/x86_64_v2/ffmpeg.tar.zst \
- && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v3/ffmpeg.tar.zst" -o /opt/binaries/x86_64_v3/ffmpeg.tar.zst \
- && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v4/ffmpeg.tar.zst" -o /opt/binaries/x86_64_v4/ffmpeg.tar.zst \
+ && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v2/ffmpeg2.tar.zst" -o /opt/binaries/x86_64_v2/ffmpeg.tar.zst \
+ && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v3/ffmpeg2.tar.zst" -o /opt/binaries/x86_64_v3/ffmpeg.tar.zst \
+ && curl -fsSL --retry 2 "${CDN_BASE}/x86_64_v4/ffmpeg2.tar.zst" -o /opt/binaries/x86_64_v4/ffmpeg.tar.zst \
 # Make encoder binaries executable
  && chmod +x \
 	/opt/binaries/language-detector \

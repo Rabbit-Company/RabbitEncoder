@@ -2,9 +2,7 @@ FROM debian:testing
 
 USER root
 ENV DEBIAN_FRONTEND=noninteractive
-ENV MAKEFLAGS="-j$(nproc)"
-
-ARG FFMPEG_REF=n9.0.2
+ARG FFMPEG_REF=n9.1
 ARG DEB_MULTIMEDIA_KEYRING_VERSION=2024.9.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
