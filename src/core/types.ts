@@ -1132,6 +1132,8 @@ export interface RepairAuditTimingTrack {
 	fitAfter?: number;
 	/** A signs, songs or forced track moves with this dialogue track of the same language. */
 	follows?: number;
+	/** The track the others were measured against, taken as correct. */
+	isReference?: boolean;
 	note?: string;
 }
 
@@ -1139,8 +1141,16 @@ export interface RepairAuditTimingFile {
 	path: string;
 	/** Text subtitle tracks. Picture tracks are not measured. */
 	tracks: RepairAuditTimingTrack[];
+	/** Why the audio was used when a reference track was asked for. */
+	referenceNote?: string;
 	error?: string;
 }
+
+/**
+ * What dialogue is measured against: the speech in the audio, or the first
+ * dialogue track of each file, of `language` when given, taken as correct.
+ */
+export type SubtitleTimingReference = { kind: "audio" } | { kind: "track"; language?: string };
 
 export interface RepairAuditSubtitleSync {
 	files: Array<{ path: string; tracks: Array<{ trackId: number; map: SubtitleTimeMap }> }>;

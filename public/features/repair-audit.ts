@@ -7,6 +7,7 @@ import type {
 	RepairAuditTimingTrack,
 	RepairAuditTrack,
 	RepairFolderAudit,
+	SubtitleTimingReference,
 } from "../types";
 import {
 	createRepairAuditGroupJobs,
@@ -152,13 +153,15 @@ function overrunText(track: RepairAuditTrack): string {
 	return `${formatDurationShort((track.overrunSeconds || 0) * 1000)} longer than the video`;
 }
 
+const TEXT_SUBTITLE_CODEC = /substation|subrip|srt|\bass\b|\bssa\b|s_text/i;
+
 function overrunTracks(file: RepairAuditFile): RepairAuditTrack[] {
 	return file.tracks.filter((track) => track.overrunSeconds);
 }
 
 /** Text subtitle tracks longer than the video, which can be ended with it. Picture subtitles cannot be cut. */
 function overrunSubtitles(file: RepairAuditFile): RepairAuditTrack[] {
-	return file.tracks.filter((track) => track.type === "subtitles" && track.overrunSeconds && /substation|subrip|srt|\bass\b|\bssa\b|s_text/i.test(track.codec));
+	return file.tracks.filter((track) => track.type === "subtitles" && track.overrunSeconds && TEXT_SUBTITLE_CODEC.test(track.codec));
 }
 
 function selectedFile(): RepairAuditFile | undefined {
@@ -615,6 +618,43 @@ let timingOpen = false;
 const timingChosen = new Set<string>();
 /** Extra shift the user typed per track, in milliseconds. */
 const timingExtra = new Map<string, number>();
+/** What dialogue is measured against: "audio", "track" for the first dialogue track, or "track:<language>". Kept across audits. */
+let timingReferenceChoice = "audio";
+/** The reference the shown results were measured against. */
+let timingMeasuredWith: SubtitleTimingReference = { kind: "audio" };
+
+function timingReference(choice = timingReferenceChoice): SubtitleTimingReference {
+	if (choice === "audio") return { kind: "audio" };
+	const language = choice.startsWith("track:") ? choice.slice("track:".length) : "";
+	return language ? { kind: "track", language } : { kind: "track" };
+}
+
+/** Languages of the text subtitles in the audit, the most common first. */
+function timingReferenceLanguages(): string[] {
+	const counts = new Map<string, number>();
+	for (const file of audit?.files ?? []) {
+		const seen = new Set(
+			file.tracks.filter((track) => track.type === "subtitles" && TEXT_SUBTITLE_CODEC.test(track.codec) && track.language).map((track) => track.language),
+		);
+		for (const language of seen) counts.set(language, (counts.get(language) ?? 0) + 1);
+	}
+	return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([language]) => language);
+}
+
+function timingReferenceSelect(disabled: boolean): string {
+	const languages = timingReferenceLanguages();
+	if (timingReferenceChoice.startsWith("track:") && !languages.includes(timingReferenceChoice.slice("track:".length))) timingReferenceChoice = "track";
+	const options = [
+		["audio", "Speech in the audio"],
+		["track", "First dialogue track"],
+		...languages.map((language) => [`track:${language}`, `First ${languageName(language)} track`]),
+	];
+	return `<label class="repair-audit-save-mode" title="A reference track is taken as correct, and the other dialogue tracks are lined up with its lines. Files without such a track are measured against the audio.">Measure against
+		<select class="select-input" id="repair-audit-timing-reference" ${disabled ? "disabled" : ""}>
+			${options.map(([value, label]) => `<option value="${escapeHtml(value!)}" ${value === timingReferenceChoice ? "selected" : ""}>${escapeHtml(label!)}</option>`).join("")}
+		</select>
+	</label>`;
+}
 
 const timingKey = (path: string, id: number) => `${path}\n${id}`;
 
@@ -695,13 +735,17 @@ function timingRow(file: RepairAuditFile, track: RepairAuditTimingTrack, all: Re
 }
 
 function timingStatusText(): string {
-	if (timingRun) return `Checking ${timingChecked} of ${timingTotal} files. The audio is read for speech, so this takes a while. No file changes.`;
+	if (timingRun) {
+		const slow = timingMeasuredWith.kind === "audio" ? " The audio is read for speech, so this takes a while." : "";
+		return `Checking ${timingChecked} of ${timingTotal} files.${slow} No file changes.`;
+	}
 	if (timingError) return timingError;
-	if (!timing) return "Compares each dialogue track with the speech in the audio. Nothing changes until you queue a fix.";
+	if (!timing) return "Nothing changes until you queue a fix.";
 	const results = [...timing.values()];
 	const failed = results.filter((file) => file.error).length;
-	const measured = results.reduce((sum, file) => sum + file.tracks.length, 0);
-	const synced = results.reduce((sum, file) => sum + file.tracks.filter((track) => track.status === "synced").length, 0);
+	const tracks = results.flatMap((file) => file.tracks.filter((track) => !track.isReference));
+	const measured = tracks.length;
+	const synced = tracks.filter((track) => track.status === "synced").length;
 	const failedText = failed ? ` ${failed} file${failed === 1 ? "" : "s"} could not be checked.` : "";
 	return `${synced} of ${measured} text track${measured === 1 ? "" : "s"} in sync.${failedText}`;
 }
@@ -719,6 +763,7 @@ function renderTiming(): void {
 	const rows = timingRows();
 	const off = rows.filter((row) => row.track.status === "off").length;
 	const failed = audit.files.filter((file) => timing?.get(file.path)?.error && !queuedPaths.has(file.path));
+	const fellBack = audit.files.filter((file) => timing?.get(file.path)?.referenceNote && !queuedPaths.has(file.path));
 	const patterns = timingPatterns(rows.map((row) => row.track));
 	const note = !timing ? "Check whether subtitles follow the audio" : off ? `${off} track${off === 1 ? "" : "s"} off` : "No track needs moving";
 	const busy = queueingGroup || !!timingRun;
@@ -726,9 +771,10 @@ function renderTiming(): void {
 	container.innerHTML = `<details class="settings-subsection repair-audit-timing"${timingOpen || (timing && rows.length) ? " open" : ""}>
 		<summary>Subtitle timing <span class="hdr-note">${escapeHtml(note)}</span></summary>
 		<div class="settings-subsection-body">
-			<p class="repair-audit-fonts-note">Dialogue tracks are compared with the speech in the audio. Signs, songs and forced tracks show with on-screen text, not speech, so they are not measured. They move with the dialogue track of the same language. A track is only offered a fix when the moved track clearly fits the speech better. Picture subtitles are not checked.</p>
+			<p class="repair-audit-fonts-note">Dialogue tracks are compared with the speech in the audio, or with a reference track you know is in sync, which is quicker and more exact. Signs, songs and forced tracks show with on-screen text, not speech, so they are not measured. They move with the dialogue track of the same language. A track is only offered a fix when the moved track clearly fits better. Picture subtitles are not checked.</p>
 			<div class="repair-audit-language-actions">
 				<span class="repair-audit-fonts-stored">${escapeHtml(timingStatusText())}</span>
+				${timingReferenceSelect(busy)}
 				<button class="btn btn-ghost btn-sm" type="button" data-audit-check-timing ${files.length && !queueingGroup ? "" : "disabled"}>${timingRun ? "Cancel" : timing ? "Check again" : "Check timing"}</button>
 			</div>
 			${patterns.length ? `<p class="repair-audit-fonts-note">The same change in several files: ${patterns.map((p) => `${escapeHtml(p.label)} in ${p.count} files`).join(", ")}.</p>` : ""}
@@ -737,6 +783,7 @@ function renderTiming(): void {
 					? `<div class="repair-audit-timing-list">${rows.map(({ file, track }) => timingRow(file, track, resultsByFile.get(file.path) ?? [])).join("")}</div>`
 					: ""
 			}
+			${fellBack.length ? `<p class="repair-audit-fonts-note">${fellBack.map((file) => `${escapeHtml(shortFileName(file.filename))}: ${escapeHtml(timing!.get(file.path)!.referenceNote!)}`).join("<br>")}</p>` : ""}
 			${failed.length ? `<p class="repair-audit-fonts-note">${failed.map((file) => `${escapeHtml(shortFileName(file.filename))}: ${escapeHtml(timing!.get(file.path)!.error!)}`).join("<br>")}</p>` : ""}
 			${
 				rows.length
@@ -767,7 +814,9 @@ async function checkTiming(): Promise<void> {
 	const controller = new AbortController();
 	const paths = audit.files.filter((file) => !queuedPaths.has(file.path)).map((file) => file.path);
 	const results = new Map<string, RepairAuditTimingFile>();
+	const reference = timingReference();
 	timingRun = controller;
+	timingMeasuredWith = reference;
 	timingChecked = 0;
 	timingTotal = paths.length;
 	timingError = "";
@@ -778,7 +827,7 @@ async function checkTiming(): Promise<void> {
 	renderTiming();
 	try {
 		for (let offset = 0; offset < paths.length; offset += 4) {
-			const batch = await checkRepairAuditTiming(paths.slice(offset, offset + 4), controller.signal);
+			const batch = await checkRepairAuditTiming(paths.slice(offset, offset + 4), reference, controller.signal);
 			if (audit !== currentAudit) return;
 			for (const file of batch.files) results.set(file.path, file);
 			timingChecked = Math.min(paths.length, offset + 4);
@@ -825,6 +874,10 @@ function refreshTimingActions(): void {
 }
 
 export function handleRepairAuditTimingChange(event: Event): void {
+	if (event.target instanceof HTMLSelectElement && event.target.id === "repair-audit-timing-reference") {
+		timingReferenceChoice = event.target.value;
+		return;
+	}
 	const input = event.target instanceof HTMLInputElement ? event.target : null;
 	if (!input || queueingGroup) return;
 	const pick = input.dataset.auditTimingTrack;
@@ -863,7 +916,7 @@ async function queueSubtitleSync(): Promise<void> {
 	const where = replaceTarget ? "The files are rewritten in place." : "New .repaired.mkv copies are written next to them.";
 	if (
 		!confirm(
-			`Move ${tracks} subtitle track${tracks === 1 ? "" : "s"} in ${files.length} file${files.length === 1 ? "" : "s"} to fit the audio?\n\nOnly the timing of the chosen tracks changes. ${where}`,
+			`Move ${tracks} subtitle track${tracks === 1 ? "" : "s"} in ${files.length} file${files.length === 1 ? "" : "s"} to fit ${timingMeasuredWith.kind === "audio" ? "the audio" : "the reference track"}?\n\nOnly the timing of the chosen tracks changes. ${where}`,
 		)
 	)
 		return;

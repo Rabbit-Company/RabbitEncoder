@@ -26,6 +26,7 @@ import type {
 	RepairAuditTrim,
 	RepairAuditSubtitleSync,
 	RepairAuditTimingFile,
+	SubtitleTimingReference,
 	RepairSubtitleTrackPlan,
 	ReleaseCheck,
 	ReleaseScan,
@@ -456,11 +457,15 @@ export async function trimRepairAuditTracks(request: RepairAuditTrim): Promise<{
 }
 
 /** How well the text subtitles of up to 4 files follow their audio, without changing them. */
-export async function checkRepairAuditTiming(paths: string[], signal?: AbortSignal): Promise<{ files: RepairAuditTimingFile[] }> {
+export async function checkRepairAuditTiming(
+	paths: string[],
+	reference: SubtitleTimingReference,
+	signal?: AbortSignal,
+): Promise<{ files: RepairAuditTimingFile[] }> {
 	const response = await authFetch(`${API}/api/repair/audit/subtitle-timing`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ paths }),
+		body: JSON.stringify({ paths, reference }),
 		signal,
 	});
 	const data = await response.json();

@@ -7,7 +7,7 @@ import { run } from "../../src/core/process";
 import type { AppConfig, Job, RepairAuditTrack } from "../../src/core/types";
 import type { Interval } from "../../src/subsearch/cues";
 import { buildRepairRetimePlans, identifyMatroska, inspectRepairAuditFile, runRepairJob, sanitizeRepairPlan } from "../../src/pipeline/repair";
-import { followCandidates, judgeDialogueTiming, judgeFileTiming } from "../../src/pipeline/subtitle-timing";
+import { followCandidates, judgeDialogueTiming, judgeFileTiming, pickReferenceTrack } from "../../src/pipeline/subtitle-timing";
 
 /** Deterministic dialogue-like timeline: lines of 1 to 4 s with pauses of 0.3 to 6 s. */
 function dialogue(durationMs: number, seed = 7): Interval[] {
@@ -75,6 +75,21 @@ describe("judgeDialogueTiming", () => {
 	test("offers nothing for dialogue that does not belong to the audio", () => {
 		const result = judgeDialogueTiming(dialogue(DURATION, 99), speech, DURATION);
 		expect(result.status).toBe("unsure");
+	});
+
+	test("against a reference track, lines timed a little differently still count as in sync", () => {
+		let state = 5;
+		const jitter = (cues: Interval[], ms: number) =>
+			cues.map((c) => {
+				const next = () => ((state = (state * 1103515245 + 12345) % 2147483648) / 2147483648 - 0.5) * 2 * ms;
+				return { startMs: Math.round(c.startMs + next()), endMs: Math.round(c.endMs + next()) };
+			});
+		const reference = jitter(speech, 200);
+		expect(judgeDialogueTiming(jitter(speech, 200), reference, DURATION, 23.976, "subtitle").status).toBe("synced");
+		const late = judgeDialogueTiming(shift(jitter(speech, 200), 300), reference, DURATION, 23.976, "subtitle");
+		expect(late.status).toBe("off");
+		expect(Math.abs(late.map!.pieces[0]!.offsetMs + 300)).toBeLessThanOrEqual(42);
+		expect(judgeDialogueTiming(dialogue(DURATION, 99), reference, DURATION, 23.976, "subtitle").status).toBe("unsure");
 	});
 
 	test("does not measure a track with too few lines", () => {
@@ -146,10 +161,48 @@ describe("judgeFileTiming", () => {
 		expect(Math.abs(result[1]!.map!.pieces[0]!.offsetMs - 1500)).toBeLessThanOrEqual(10);
 	});
 
+	test("dialogue is measured against a reference track and no audio is needed", () => {
+		const reference = dialogue(DURATION, 11);
+		const result = judgeFileTiming(
+			[
+				{ track: subtitle(2, "en", "Full"), cues: reference },
+				{ track: subtitle(3, "en", "Signs"), cues: signs },
+				{ track: subtitle(4, "ger", "Full"), cues: shift(reference, -250) },
+				{ track: subtitle(5, "fre", "Full"), cues: shift(reference, 40) },
+			],
+			null,
+			DURATION,
+			0,
+			2,
+		);
+		const [en, enSigns, de, fr] = result;
+		expect(en!.status).toBe("synced");
+		expect(en!.isReference).toBe(true);
+		expect(enSigns!.status).toBe("synced");
+		expect(enSigns!.follows).toBe(2);
+		// Shifts too small to trust from the audio are found against a track.
+		expect(de!.status).toBe("off");
+		expect(Math.abs(de!.map!.pieces[0]!.offsetMs - 250)).toBeLessThanOrEqual(10);
+		expect(fr!.status).toBe("synced");
+	});
+
 	test("nothing is judged without speech", () => {
 		const result = judgeFileTiming([{ track: subtitle(2, "en", "Full"), cues: speech }], null, DURATION);
 		expect(result[0]!.status).toBe("unchecked");
 	});
+});
+
+test("the reference is the first dialogue track, of the language asked for", () => {
+	const tracks = [
+		{ track: subtitle(2, "en", "Signs"), cues: signs },
+		{ track: subtitle(3, "eng", "Full"), cues: speech },
+		{ track: subtitle(4, "ger", "Full"), cues: speech },
+		{ track: subtitle(5, "en", "Forced", { isForced: true }), cues: speech },
+	];
+	expect(pickReferenceTrack(tracks)?.id).toBe(3);
+	expect(pickReferenceTrack(tracks, "en")?.id).toBe(3);
+	expect(pickReferenceTrack(tracks, "de")?.id).toBe(4);
+	expect(pickReferenceTrack(tracks, "ja")).toBeNull();
 });
 
 test("signs pick the dialogue track of their own release by shared title words", () => {

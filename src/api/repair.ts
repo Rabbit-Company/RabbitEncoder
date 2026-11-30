@@ -11,6 +11,7 @@ import {
 	type RepairAuditTrim,
 	type RepairAuditSubtitleSync,
 	type RepairAuditTimingFile,
+	type SubtitleTimingReference,
 	type RepairInspectionFile,
 	type RepairPlan,
 	type RepairSourceLayout,
@@ -438,15 +439,18 @@ export function registerRepairRoutes(app: Web, config: AppConfig): void {
 	/** How well the text subtitles of a few audited files follow their audio, without changing them. The client sends a folder in batches. */
 	app.post("/api/repair/audit/subtitle-timing", async (c) => {
 		try {
-			const raw = (await c.req.json()) as { paths?: unknown };
+			const raw = (await c.req.json()) as { paths?: unknown; reference?: { kind?: unknown; language?: unknown } };
 			if (!Array.isArray(raw?.paths) || !raw.paths.length || raw.paths.length > 4) throw new Error("Choose between 1 and 4 files");
 			const paths = [...new Set(raw.paths.map((path) => resolveAllowedMkv(String(path), config, "Audit file")))];
+			const language = typeof raw.reference?.language === "string" ? raw.reference.language.trim() : "";
+			if (language && !/^[a-z]{2,3}(-[a-z0-9]{1,8})*$/i.test(language)) throw new Error("Unknown reference language");
+			const reference: SubtitleTimingReference = raw.reference?.kind === "track" ? { kind: "track", ...(language ? { language } : {}) } : { kind: "audio" };
 			const files = await mapPool(paths, 2, async (path): Promise<RepairAuditTimingFile> => {
 				if (c.req.signal.aborted) return { path, tracks: [] };
 				const workDir = join(config.tempDir, `subtitle-timing-${randomUUID()}`);
 				mkdirSync(workDir, { recursive: true });
 				try {
-					return await analyzeSubtitleTiming(path, workDir, c.req.signal);
+					return await analyzeSubtitleTiming(path, workDir, c.req.signal, reference);
 				} catch (error: any) {
 					if (!c.req.signal.aborted) Logger.warn(`[repair] Could not check the subtitle timing of ${basename(path)}: ${error?.message || error}`);
 					return { path, tracks: [], error: error?.message || String(error) };
