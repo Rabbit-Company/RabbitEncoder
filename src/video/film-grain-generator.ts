@@ -232,7 +232,8 @@ export async function measureFilmGrain(opts: MeasureFilmGrainOptions): Promise<n
 	try {
 		const original = await probeFile(sourcePath);
 		const denoised = opts.denoisedProbe ?? (await probeFile(denoisedPath));
-		if (Math.abs(original.videoStreamFps - denoised.videoStreamFps) > 0.01) throw new Error("Original and denoised videos must have the same frame rate");
+		if (!opts.allowVfr && Math.abs(original.videoStreamFps - denoised.videoStreamFps) > 0.01)
+			throw new Error("Original and denoised videos must have the same frame rate");
 		const source = decodedFrameSize(original);
 		const target = decodedFrameSize(denoised);
 		if (target.width > source.width || target.height > source.height)
