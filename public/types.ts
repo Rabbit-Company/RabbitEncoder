@@ -1603,8 +1603,12 @@ export interface FontCheckFileGap {
 	missing: string;
 	/** Characters of that text the font does draw, which a fallback without them leaves in it. */
 	has: string;
-	/** Families the video carries that draw every missing character, with the characters of `has` each lacks. */
-	fits: { family: string; keep: string }[];
+	/**
+	 * Families that draw every missing character: ones the video carries, and
+	 * library ones it does not. Each with the characters of `has` it lacks,
+	 * which stay in the old font, and what its lines would still leave undrawn.
+	 */
+	fits: { family: string; keep: string; left?: string; library?: true }[];
 	/** The font lacks them only because Rabbit cut them out, and its full copy is stored. */
 	restorable?: boolean;
 }
@@ -1632,10 +1636,14 @@ export interface FontCheckGap {
 
 export interface FontCheckFallback {
 	family: string;
-	/** Carried by the videos, in how many of them it fits. Library fonts fit every video that lacks a font of that family. */
+	/** Videos it fits. */
 	files: number;
+	/** Characters that stay in the old font, as this one lacks them. */
+	keep?: string;
+	/** Characters its lines would still leave undrawn, in some video. */
+	left?: string;
 	/** From the font library, attached whole to videos that lack it. */
-	library?: { size: number; keep: string };
+	library?: { size: number };
 }
 
 /** A font the subtitles of a folder use that some of its videos do not carry. */

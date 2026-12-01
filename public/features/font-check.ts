@@ -141,8 +141,7 @@ function reach(): { files: number; unreachable: number } {
 				else unreachable++;
 				continue;
 			}
-			const fromLibrary = result.gaps?.find((g) => g.key === gap.key)?.fallbacks.some((f) => f.library && normalize(f.family) === normalize(to));
-			if (gap.fits.some((f) => normalize(f.family) === normalize(to)) || (fromLibrary && !families.has(normalize(to)))) fixed = true;
+			if (gap.fits.some((f) => normalize(f.family) === normalize(to))) fixed = true;
 			else unreachable++;
 		}
 		if (fixed) files++;
@@ -240,6 +239,7 @@ function gapSelect(gap: FontCheckGap): string {
 	const carried = gap.fallbacks.filter((f) => !f.library);
 	const fromLibrary = gap.fallbacks.filter((f) => f.library);
 	const group = (label: string, options: string[]) => (options.length ? `<optgroup label="${escapeHtml(label)}">${options.join("")}</optgroup>` : "");
+	const leaves = (f: FontCheckGap["fallbacks"][number]) => (f.left ? `, leaves ${[...f.left].length} undrawn` : "");
 	const restore = gap.restorable
 		? `<option value="${RESTORE}"${chosen === RESTORE ? " selected" : ""}>Give back the characters Rabbit cut out (${gap.restorable === gap.files ? "every video" : `${gap.restorable} of ${gap.files} videos`})</option>`
 		: "";
@@ -248,11 +248,11 @@ function gapSelect(gap: FontCheckGap): string {
 		${group("The font itself", restore ? [restore] : [])}
 		${group(
 			"Already in the videos, no extra size",
-			carried.map((f) => option(f.family, `Use ${f.family} (${f.files === gap.files ? "every video" : `${f.files} of ${gap.files} videos`})`)),
+			carried.map((f) => option(f.family, `Use ${f.family} (${f.files === gap.files ? "every video" : `${f.files} of ${gap.files} videos`}${leaves(f)})`)),
 		)}
 		${group(
 			"From the font library",
-			fromLibrary.map((f) => option(f.family, `Use ${f.family} (attached, +${size(f.library!.size)})`)),
+			fromLibrary.map((f) => option(f.family, `Use ${f.family} (attached, +${size(f.library!.size)}${leaves(f)})`)),
 		)}
 	</select>`;
 }
@@ -262,7 +262,8 @@ function gapRow(gap: FontCheckGap): string {
 	const fallback = chosen ? gap.fallbacks.find((f) => normalize(f.family) === normalize(chosen)) : undefined;
 	const tracks = gap.languages.length ? ` in the ${gap.languages.join(", ")} subtitles` : "";
 	const notes = [`Missing ${shownChars(gap.missing)}${tracks}.`];
-	if (fallback?.library?.keep) notes.push(`${shownChars(fallback.library.keep)} stays in ${gap.font}, as ${fallback.family} lacks it.`);
+	if (fallback?.keep) notes.push(`${shownChars(fallback.keep)} stays in ${gap.font}, as ${fallback.family} lacks it.`);
+	if (fallback?.left) notes.push(`Tried on the lines, ${fallback.family} still leaves ${shownChars(fallback.left)} without a font that draws it.`);
 	if (chosen === RESTORE) notes.push("Its full copy has them. The other fonts Rabbit can cut down are cut to the text as well.");
 	if (!gap.fallbacks.length && !gap.restorable)
 		notes.push("No font in the videos or the font library has these characters. Add one to the library, then check again.");
@@ -365,8 +366,10 @@ async function poll(): Promise<void> {
 
 /**
  * A new result, with every gap set to its best fix that adds no font: the
- * characters Rabbit cut out given back, or else a font the videos carry. A
- * library font adds size to every video, so it is left for a person to choose.
+ * characters Rabbit cut out given back, or else a font every video carries
+ * that leaves nothing undrawn on the lines. A library font adds size to every
+ * video, and a font that leaves characters undrawn trades one problem for
+ * another, so those are left for a person to choose.
  */
 function adoptResult(next: FontCheckResult): void {
 	const first = !result;
@@ -374,7 +377,7 @@ function adoptResult(next: FontCheckResult): void {
 	if (!first) return;
 	gapFixes.clear();
 	for (const gap of next.gaps ?? []) {
-		const carried = gap.fallbacks.find((f) => !f.library);
+		const carried = gap.fallbacks.find((f) => !f.library && !f.left && f.files === gap.files);
 		if (gap.restorable === gap.files) gapFixes.set(gap.key, RESTORE);
 		else if (carried) gapFixes.set(gap.key, carried.family);
 	}

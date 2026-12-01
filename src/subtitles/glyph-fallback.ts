@@ -86,6 +86,27 @@ export function findGlyphGaps(doc: string, coverageOf: (font: string, bold: bool
 	return [...gaps.values()];
 }
 
+/** The characters each dialogue line draws in a carried font that lacks them, by line index. */
+export function undrawnByLine(doc: string, coverageOf: (font: string, bold: boolean, italic: boolean) => Set<number> | undefined): Map<number, Set<number>> {
+	const out = new Map<number, Set<number>>();
+	for (const line of assDialogueLines(doc)) {
+		for (const piece of line.pieces) {
+			if (piece.kind !== "text" || piece.drawing) continue;
+			const font = normalizeFontName(piece.font);
+			const coverage = font ? coverageOf(font, piece.bold, piece.italic) : undefined;
+			if (!coverage) continue;
+			for (const ch of drawnText(piece.raw)) {
+				const cp = ch.codePointAt(0)!;
+				if (isInvisible(cp) || coverage.has(cp)) continue;
+				let set = out.get(line.index);
+				if (!set) out.set(line.index, (set = new Set()));
+				set.add(cp);
+			}
+		}
+	}
+	return out;
+}
+
 /** Text in `from` holding any of `chars` is drawn in `to` instead, all but the characters in `keep`, which `from` draws and `to` does not. */
 export interface FontFallback {
 	from: string;

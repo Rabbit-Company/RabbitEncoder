@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { getDefaultJobSettings } from "../../src/core/config";
 import { run } from "../../src/core/process";
-import type { AppConfig, FontCheckFile, Job, RepairAuditTrack } from "../../src/core/types";
+import type { AppConfig, FontCheckFile, FontCheckFileGap, Job, RepairAuditTrack } from "../../src/core/types";
 import {
 	buildFontCheckPlans,
 	checkFolderFonts,
@@ -230,7 +230,38 @@ describe("fonts that lack characters", () => {
 		expect(details.get("noto sans 2\nThai")).toEqual({ font: "Noto Sans 2", script: "Thai", samples: ["ยา●ซ่า"] });
 	});
 
-	const withGaps = (name: string, fits: { family: string; keep: string }[], families: string[]): FontCheckFile => ({
+	test("tries each font on the lines, and reports what it would still leave undrawn", () => {
+		const ass = [
+			"[V4+ Styles]",
+			"Format: Name, Fontname, Bold, Italic",
+			"Style: Sign,Noto Sans 2,0,0",
+			"[Events]",
+			"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+			"Dialogue: 0,0:00:00.00,0:00:01.00,Sign,,0,0,0,,ยา 1",
+			"Dialogue: 0,0:00:01.00,0:00:02.00,Sign,,0,0,0,,{\\b1}ยา",
+		].join("\n");
+		const sign = face("Noto Sans 2", " 1");
+		const thai = face("Thai Sans", " ยา1");
+		// Its bold face lacks า, which the bold line would then lose.
+		const halfBold = { ...face("Half Thai", " ยา1"), names: ["half thai"] };
+		const halfBoldBold = { ...face("Half Thai", " ย1"), names: ["half thai"], bold: true };
+		const library = [{ family: "Library Thai", faces: [face("Library Thai", " ยา")], library: { size: 10, keys: ["th"] } }];
+		const { gaps } = fileGaps(new Map([[2, [gap("ยา", "1", [5, 6])]]]), [sign, thai, halfBold, halfBoldBold], new Map([[2, ass]]), library);
+		expect(gaps[0]!.fits).toEqual([
+			{ family: "Thai Sans", keep: "" },
+			{ family: "Half Thai", keep: "", left: "า" },
+			{ family: "Library Thai", keep: "1", library: true },
+		]);
+
+		const result = summarizeFontCheck("/show", [{ ...file("E01.mkv", [], ["Noto Sans 2"]), tracks: [sub(2, "th")], gaps }], new Map(), new Map(), library);
+		expect(result.gaps![0]!.fallbacks).toEqual([
+			{ family: "Thai Sans", files: 1 },
+			{ family: "Library Thai", files: 1, keep: "1", library: { size: 10 } },
+			{ family: "Half Thai", files: 1, left: "า" },
+		]);
+	});
+
+	const withGaps = (name: string, fits: FontCheckFileGap["fits"], families: string[]): FontCheckFile => ({
 		...file(name, [], families),
 		tracks: [sub(14, "th")],
 		gaps: [{ key: "noto sans 2\nThai", tracks: [14], lines: 3, missing: "ยา", has: "●", fits }],
@@ -239,13 +270,13 @@ describe("fonts that lack characters", () => {
 		"/show",
 		[
 			withGaps("E01.mkv", [{ family: "Noto Sans Thai", keep: "" }], ["Noto Sans 2", "Noto Sans Thai"]),
-			withGaps("E02.mkv", [], ["Noto Sans 2"]),
+			withGaps("E02.mkv", [{ family: "Noto Sans Thai", keep: "●", library: true }], ["Noto Sans 2"]),
 			withGaps("E03.mkv", [], ["Noto Sans 2", "Noto Sans Thai"]),
 		],
 		new Map(),
 		new Map([["noto sans 2\nThai", { font: "Noto Sans 2", script: "Thai", samples: ["ยา"] }]]),
+		[{ family: "Noto Sans Thai", faces: [], library: { size: 100, keys: ["th"] } }],
 	);
-	result.gaps![0]!.fallbacks.push({ family: "Noto Sans Thai", files: 0, library: { size: 100, keep: "●" } });
 
 	test("sums each gap over the folder", () => {
 		expect(result.gaps).toEqual([
@@ -260,7 +291,7 @@ describe("fonts that lack characters", () => {
 				languages: ["th"],
 				fallbacks: [
 					{ family: "Noto Sans Thai", files: 1 },
-					{ family: "Noto Sans Thai", files: 0, library: { size: 100, keep: "●" } },
+					{ family: "Noto Sans Thai", files: 1, keep: "●", library: { size: 100 } },
 				],
 			},
 		]);
