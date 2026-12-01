@@ -1,4 +1,4 @@
-import type { FontCheckMissing, FontCheckProgress, FontCheckResult, SubtitleFileFontSource } from "../types";
+import type { FontCheckGap, FontCheckMissing, FontCheckProgress, FontCheckResult, SubtitleFileFontSource } from "../types";
 import { cancelFontCheck, createFontCheckJobs, fetchFontCheck, fetchFonts, startFontCheck, uploadLibraryFont, uploadSubtitleFont } from "../api/client";
 import { buttonById, byId, inputById } from "../shared/dom";
 import { errorMessage } from "../shared/errors";
@@ -16,6 +16,8 @@ interface LibraryFamily {
 }
 
 const CLOSEST = "__closest__";
+/** Gives a font Rabbit cut down the characters it lacks back from its full copy. */
+const RESTORE = "__restore__";
 
 /** A folder to check, or the videos chosen one by one. Only one of them is set. */
 let folder = "";
@@ -29,6 +31,8 @@ let library: LibraryFamily[] = [];
 let addingToLibrary = false;
 const uploads = new Map<string, SubtitleFileFontSource>();
 const fixes = new Map<string, Fix>();
+/** The family each gap's text is drawn in instead, by gap key. */
+const gapFixes = new Map<string, string>();
 
 const escapeHtml = (value: unknown): string =>
 	String(value ?? "")
@@ -129,6 +133,18 @@ function reach(): { files: number; unreachable: number } {
 				else unreachable++;
 			}
 		}
+		for (const gap of file.gaps ?? []) {
+			const to = gapFixes.get(gap.key);
+			if (!to) continue;
+			if (to === RESTORE) {
+				if (gap.restorable) fixed = true;
+				else unreachable++;
+				continue;
+			}
+			const fromLibrary = result.gaps?.find((g) => g.key === gap.key)?.fallbacks.some((f) => f.library && normalize(f.family) === normalize(to));
+			if (gap.fits.some((f) => normalize(f.family) === normalize(to)) || (fromLibrary && !families.has(normalize(to)))) fixed = true;
+			else unreachable++;
+		}
 		if (fixed) files++;
 	}
 	return { files, unreachable };
@@ -209,6 +225,63 @@ function fontRow(font: FontCheckMissing): string {
 	</div>`;
 }
 
+const MAX_SHOWN_CHARS = 40;
+
+/** Characters as a list to read, a combining mark drawn on a dotted circle so it shows alone. */
+const shownChars = (text: string) => {
+	const all = [...text].map((ch) => (/\p{M}/u.test(ch) ? `\u25cc${ch}` : ch));
+	return all.length > MAX_SHOWN_CHARS ? `${all.slice(0, MAX_SHOWN_CHARS).join(" ")} and ${all.length - MAX_SHOWN_CHARS} more` : all.join(" ");
+};
+
+function gapSelect(gap: FontCheckGap): string {
+	const chosen = gapFixes.get(gap.key) ?? "";
+	const option = (family: string, label: string) =>
+		`<option value="${escapeHtml(family)}"${normalize(family) === normalize(chosen) ? " selected" : ""}>${escapeHtml(label)}</option>`;
+	const carried = gap.fallbacks.filter((f) => !f.library);
+	const fromLibrary = gap.fallbacks.filter((f) => f.library);
+	const group = (label: string, options: string[]) => (options.length ? `<optgroup label="${escapeHtml(label)}">${options.join("")}</optgroup>` : "");
+	const restore = gap.restorable
+		? `<option value="${RESTORE}"${chosen === RESTORE ? " selected" : ""}>Give back the characters Rabbit cut out (${gap.restorable === gap.files ? "every video" : `${gap.restorable} of ${gap.files} videos`})</option>`
+		: "";
+	return `<select class="select-input" data-fontcheck-gap="${escapeHtml(gap.key)}" ${queueing ? "disabled" : ""}>
+		<option value="">Leave as it is</option>
+		${group("The font itself", restore ? [restore] : [])}
+		${group(
+			"Already in the videos, no extra size",
+			carried.map((f) => option(f.family, `Use ${f.family} (${f.files === gap.files ? "every video" : `${f.files} of ${gap.files} videos`})`)),
+		)}
+		${group(
+			"From the font library",
+			fromLibrary.map((f) => option(f.family, `Use ${f.family} (attached, +${size(f.library!.size)})`)),
+		)}
+	</select>`;
+}
+
+function gapRow(gap: FontCheckGap): string {
+	const chosen = gapFixes.get(gap.key);
+	const fallback = chosen ? gap.fallbacks.find((f) => normalize(f.family) === normalize(chosen)) : undefined;
+	const tracks = gap.languages.length ? ` in the ${gap.languages.join(", ")} subtitles` : "";
+	const notes = [`Missing ${shownChars(gap.missing)}${tracks}.`];
+	if (fallback?.library?.keep) notes.push(`${shownChars(fallback.library.keep)} stays in ${gap.font}, as ${fallback.family} lacks it.`);
+	if (chosen === RESTORE) notes.push("Its full copy has them. The other fonts Rabbit can cut down are cut to the text as well.");
+	if (!gap.fallbacks.length && !gap.restorable)
+		notes.push("No font in the videos or the font library has these characters. Add one to the library, then check again.");
+	return `<div class="subfiles-font fontcheck-gap${chosen ? "" : " is-missing"}">
+		<span class="subfiles-font-name" title="${escapeHtml(gap.samples.join("\n"))}">${escapeHtml(gap.font)} <span class="fontcheck-gap-script">has no ${escapeHtml(gap.script)}</span></span>
+		<span class="subfiles-font-used" title="${escapeHtml(`${plural(gap.lines, "line")} in ${plural(gap.files, "video")}`)}">${plural(gap.lines, "line")}</span>
+		<span class="fontcheck-fix">${gap.fallbacks.length || gap.restorable ? gapSelect(gap) : ""}</span>
+		<small class="fontcheck-gap-detail">${escapeHtml(notes.join(" "))}${gap.samples[0] ? ` <span class="fontcheck-gap-sample">${escapeHtml(gap.samples[0])}</span>` : ""}</small>
+	</div>`;
+}
+
+function gapsHtml(): string {
+	const gaps = result?.gaps ?? [];
+	if (!gaps.length) return "";
+	return `<h3 class="fontcheck-section">Fonts that lack characters</h3>
+		<p class="subfiles-font-warning">These fonts are attached, but the subtitles draw text in them they have no letters for. Players then pick some other font on their own, or show empty boxes or nothing. TVs, phones and web players often do. Drawing that text in a font that has the letters rewrites the font names of only those lines and remuxes the video. The rest of each line keeps its font, position and look.</p>
+		<div class="subfiles-font-list">${gaps.map(gapRow).join("")}</div>`;
+}
+
 function renderResults(): void {
 	const container = byId("fontcheck-results");
 	if (!result) {
@@ -219,14 +292,19 @@ function renderResults(): void {
 	}
 	const unreadable = result.files.filter((file) => file.error);
 	const lacking = result.files.filter((file) => file.missing.length);
-	const parts = [
-		plural(result.files.length, "video"),
-		result.missing.length ? `${plural(result.missing.length, "font")} missing in ${plural(lacking.length, "video")}` : "No fonts missing",
+	const gaps = result.gaps ?? [];
+	const parts: { text: string; className?: string }[] = [
+		{ text: plural(result.files.length, "video") },
+		result.missing.length
+			? { text: `${plural(result.missing.length, "font")} missing in ${plural(lacking.length, "video")}`, className: "has-outliers" }
+			: { text: "No fonts missing", className: "all-matching" },
 	];
-	if (unreadable.length) parts.push(`${unreadable.length} could not be read`);
-	byId("fontcheck-summary").innerHTML = parts
-		.map((part, i) => `<span class="${i === 1 ? (result!.missing.length ? "has-outliers" : "all-matching") : ""}">${escapeHtml(part)}</span>`)
-		.join("");
+	if (gaps.length) {
+		const fonts = new Set(gaps.map((gap) => normalize(gap.font))).size;
+		parts.push({ text: `${plural(fonts, "font")} lack${fonts === 1 ? "s" : ""} characters`, className: "has-outliers" });
+	}
+	if (unreadable.length) parts.push({ text: `${unreadable.length} could not be read` });
+	byId("fontcheck-summary").innerHTML = parts.map((part) => `<span class="${part.className ?? ""}">${escapeHtml(part.text)}</span>`).join("");
 	const { unreachable } = reach();
 	const bulkTargets = mapTargets("");
 	const anyTarget = bulkTargets.carried.length + bulkTargets.library.length + bulkTargets.uploaded.length > 0;
@@ -242,10 +320,13 @@ function renderResults(): void {
 				<button class="btn btn-ghost btn-sm" type="button" data-fontcheck-bulk ${queueing || !anyTarget ? "disabled" : ""}>Apply</button>
 				<label class="btn btn-ghost btn-sm${queueing || addingToLibrary ? " is-disabled" : ""}" title="Store font files in the font library, where every Font Check can attach them">${addingToLibrary ? "Adding..." : "Add to library..."}<input type="file" accept=".ttf,.otf,.ttc,.otc" multiple data-fontcheck-library hidden ${queueing || addingToLibrary ? "disabled" : ""}></label>
 			</div>
-			<div class="subfiles-font-list">${result.missing.map(fontRow).join("")}</div>
-			${unreachable ? `<div class="repair-pair-warning">${plural(unreachable, "video")} lack${unreachable === 1 ? "s" : ""} the font a missing font is pointed at, so ${unreachable === 1 ? "it stays" : "they stay"} as ${unreachable === 1 ? "it is" : "they are"} for that font.</div>` : ""}`
-			: '<div class="repair-audit-match">Every font the subtitles use is attached to its video.</div>'
+			<div class="subfiles-font-list">${result.missing.map(fontRow).join("")}</div>`
+			: gaps.length
+				? ""
+				: '<div class="repair-audit-match">Every font the subtitles use is attached to its video and has every character they draw in it.</div>'
 	}
+	${gapsHtml()}
+	${unreachable ? `<div class="repair-pair-warning">${plural(unreachable, "video")} lack${unreachable === 1 ? "s" : ""} the font chosen for a fix, so ${unreachable === 1 ? "it stays" : "they stay"} as ${unreachable === 1 ? "it is" : "they are"} for that font.</div>` : ""}
 	${unreadable.length ? `<details class="fontcheck-unreadable"><summary>${plural(unreadable.length, "video")} could not be read</summary><ul>${unreadable.map((file) => `<li><strong>${escapeHtml(file.fileName)}</strong> ${escapeHtml(file.error)}</li>`).join("")}</ul></details>` : ""}`;
 	renderQueueButton();
 }
@@ -272,7 +353,7 @@ async function poll(): Promise<void> {
 	if (!scanId) return;
 	try {
 		progress = await fetchFontCheck(scanId);
-		if (progress.result) result = progress.result;
+		if (progress.result && progress.result !== result) adoptResult(progress.result);
 		if (progress.error) setError(progress.error);
 	} catch (error) {
 		progress = null;
@@ -280,6 +361,23 @@ async function poll(): Promise<void> {
 	}
 	render();
 	if (scanning()) pollTimer = setTimeout(() => void poll(), 800);
+}
+
+/**
+ * A new result, with every gap set to its best fix that adds no font: the
+ * characters Rabbit cut out given back, or else a font the videos carry. A
+ * library font adds size to every video, so it is left for a person to choose.
+ */
+function adoptResult(next: FontCheckResult): void {
+	const first = !result;
+	result = next;
+	if (!first) return;
+	gapFixes.clear();
+	for (const gap of next.gaps ?? []) {
+		const carried = gap.fallbacks.find((f) => !f.library);
+		if (gap.restorable === gap.files) gapFixes.set(gap.key, RESTORE);
+		else if (carried) gapFixes.set(gap.key, carried.family);
+	}
 }
 
 function reset(): void {
@@ -290,6 +388,7 @@ function reset(): void {
 	result = null;
 	uploads.clear();
 	fixes.clear();
+	gapFixes.clear();
 }
 
 export function openFontCheck(): void {
@@ -386,7 +485,11 @@ async function upload(key: string, file: File): Promise<void> {
 export function handleFontCheckChange(event: Event): void {
 	const target = event.target;
 	if (queueing) return;
-	if (target instanceof HTMLSelectElement && target.dataset.fontcheckFix !== undefined) {
+	if (target instanceof HTMLSelectElement && target.dataset.fontcheckGap !== undefined) {
+		if (target.value) gapFixes.set(target.dataset.fontcheckGap, target.value);
+		else gapFixes.delete(target.dataset.fontcheckGap);
+		renderResults();
+	} else if (target instanceof HTMLSelectElement && target.dataset.fontcheckFix !== undefined) {
 		const key = target.dataset.fontcheckFix;
 		if (!target.value) fixes.delete(key);
 		else if (target.value === "upload") fixes.set(key, { kind: "upload" });
@@ -421,6 +524,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		uploads: chosen.filter(([, fix]) => fix.kind === "upload").map(([key]) => ({ key, path: uploads.get(key)!.path })),
 		maps: chosen.flatMap(([key, fix]) => (fix.kind === "map" ? [{ key, to: fix.to }] : [])),
 		library: chosen.flatMap(([key, fix]) => (fix.kind === "library" ? [{ key, family: fix.family }] : [])),
+		fallbacks: [...gapFixes].map(([key, to]) => ({ key, to })),
 		replaceTarget: (byId("fontcheck-save-mode") as HTMLSelectElement).value === "existing",
 	};
 	// An upload a mapping points at travels with it.
@@ -441,6 +545,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		result = null;
 		fixes.clear();
 		uploads.clear();
+		gapFixes.clear();
 		void update().catch(() => {});
 	} catch (error) {
 		setError(errorMessage(error));

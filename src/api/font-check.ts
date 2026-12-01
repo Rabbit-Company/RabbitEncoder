@@ -5,7 +5,7 @@ import type { Web } from "@rabbit-company/web";
 import type { AppConfig, FontCheckJobRequest, FontCheckProgress, SubtitleFileFontSource } from "../core/types";
 import { Logger } from "../core/logger";
 import { CancelledError } from "../core/process";
-import { buildFontCheckPlans, checkFolderFonts, type FontCheckUpload } from "../pipeline/font-check";
+import { buildFontCheckPlans, checkFolderFonts, RESTORE, type FontCheckUpload } from "../pipeline/font-check";
 import { fontRegistry } from "../fonts/fonts";
 import { readFontSource } from "../pipeline/subtitle-files";
 import { normalizeFontName } from "../subtitles/ass-classifier";
@@ -67,7 +67,14 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 			scans.set(id, scan);
 			const tempDir = join(config.tempDir, `font-check-${id}`);
 			mkdirSync(tempDir, { recursive: true });
-			void checkFolderFonts(folder, paths, tempDir, (done, current) => Object.assign(scan, { done, current }), scan.controller.signal)
+			void checkFolderFonts(
+				folder,
+				paths,
+				tempDir,
+				(done, current) => Object.assign(scan, { done, current }),
+				scan.controller.signal,
+				config.defaults.fontGroup,
+			)
 				.then((result) => (scan.result = result))
 				.catch((error) => {
 					scan.error = error instanceof CancelledError ? "The font check was cancelled" : error instanceof Error ? error.message : String(error);
@@ -101,7 +108,14 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 			const result = typeof raw.scanId === "string" ? scans.get(raw.scanId)?.result : undefined;
 			if (!result) throw new Error("The font check has expired. Check the fonts again.");
 			const requested = raw.library ?? [];
-			if (!Array.isArray(raw.uploads) || !Array.isArray(raw.maps) || !Array.isArray(requested) || raw.uploads.length + raw.maps.length + requested.length > 300)
+			const rawFallbacks = raw.fallbacks ?? [];
+			if (
+				!Array.isArray(raw.uploads) ||
+				!Array.isArray(raw.maps) ||
+				!Array.isArray(requested) ||
+				!Array.isArray(rawFallbacks) ||
+				raw.uploads.length + raw.maps.length + requested.length + rawFallbacks.length > 300
+			)
 				throw new Error("Invalid font fixes");
 			const keys = new Set(result.missing.map((m) => m.key));
 			const uploads: FontCheckUpload[] = [];
@@ -125,8 +139,18 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 				if (!libraryFamily(family).some((face) => face.names.includes(entry.key))) throw new Error(`The library has no font named "${entry.key}" in ${family}`);
 				return { key: entry.key, family };
 			});
-			if (!uploads.length && !maps.length && !library.length) throw new Error("Choose a fix for at least one font");
-			const wanted = new Set([...library.map((l) => l.family), ...maps.map((m) => m.to)].map(normalizeFontName));
+			const gaps = new Map((result.gaps ?? []).map((g) => [g.key, g]));
+			const fallbacks = rawFallbacks.map((entry) => {
+				const gap = typeof entry?.key === "string" ? gaps.get(entry.key) : undefined;
+				const to = typeof entry?.to === "string" ? entry.to.trim() : "";
+				const known = to === RESTORE ? !!gap?.restorable : !!gap?.fallbacks.some((f) => normalizeFontName(f.family) === normalizeFontName(to));
+				if (!gap || !known) throw new Error("Invalid font fallback");
+				return { key: gap.key, to };
+			});
+			if (!uploads.length && !maps.length && !library.length && !fallbacks.length) throw new Error("Choose a fix for at least one font");
+			const wanted = new Set(
+				[...library.map((l) => l.family), ...maps.map((m) => m.to), ...fallbacks.filter((f) => f.to !== RESTORE).map((f) => f.to)].map(normalizeFontName),
+			);
 			const libraryFonts: SubtitleFileFontSource[] = faces
 				.filter((face) => wanted.has(normalizeFontName(face.family)))
 				.map(({ path, fileName, family, names }) => ({ path, fileName, family, names }));
@@ -134,7 +158,7 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 			workRoot = join(config.tempDir, "font-fix", randomUUID());
 			const { plans, unreachable } = buildFontCheckPlans(
 				result,
-				{ maps, library, replaceTarget: raw.replaceTarget !== false },
+				{ maps, library, fallbacks, replaceTarget: raw.replaceTarget !== false },
 				uploads,
 				workRoot,
 				libraryFonts,

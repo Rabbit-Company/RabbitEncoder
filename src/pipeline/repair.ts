@@ -39,6 +39,7 @@ import {
 } from "../fonts/rabbit-faces";
 import { extractUsedFonts, normalizeFontName } from "../subtitles/ass-classifier";
 import { styleSrtAss, restyleAssDialogueFont } from "../subtitles/ass-style";
+import { applyFontFallbacks } from "../subtitles/glyph-fallback";
 import { zlibWorthIt } from "../subtitles/zlib-probe";
 import { DEFAULT_STYLE_APPEARANCE } from "../subtitles/subtitle-style";
 import {
@@ -985,15 +986,35 @@ function sanitizeFontFix(raw: unknown): RepairFontFix | null {
 		if (!from || !to || /[,\\{}]/.test(from + to)) throw new Error("Invalid font mapping");
 		return { from, to };
 	});
+	if (fix.fallbacks !== undefined && (!Array.isArray(fix.fallbacks) || fix.fallbacks.length > 300)) throw new Error("Invalid font fallbacks");
+	const fallbacks = (fix.fallbacks ?? []).map((fallback) => {
+		const from = checkedText(fallback?.from, 200);
+		const to = checkedText(fallback?.to, 200);
+		const chars = typeof fallback?.chars === "string" ? fallback.chars : "";
+		const keep = typeof fallback?.keep === "string" ? fallback.keep : "";
+		if (!from || !to || /[,\\{}]/.test(from + to) || !chars || [...chars].length > 20_000 || [...keep].length > 20_000)
+			throw new Error("Invalid font fallback");
+		return { from, to, chars, keep };
+	});
 	const attachments = fix.attachments.map((font) => {
 		const file = checkedText(font?.file, 4096);
 		const fileName = checkedText(font?.fileName, 255);
 		if (!file || !fileName || fileName.includes("/") || !file.startsWith(`${workDir}/`)) throw new Error("Invalid font attachment");
 		return { file, fileName, names: Array.isArray(font.names) ? font.names.filter((n): n is string => typeof n === "string").slice(0, 50) : [] };
 	});
-	if (!maps.length && !attachments.length) return null;
-	return { maps, attachments, workDir };
+	if (!maps.length && !attachments.length && !fallbacks.length) return null;
+	return { maps, ...(fallbacks.length ? { fallbacks } : {}), attachments, workDir };
 }
+
+/** A font fix's renames, then its fallbacks, applied to one ASS document. */
+export function applyFontFix(text: string, fix: RepairFontFix | undefined): string {
+	const renames = fontFixRenames(fix);
+	const renamed = renames.length ? renameAssFonts(text, renames) : text;
+	const fallbacks = (fix?.fallbacks ?? []).map((f) => ({ from: f.from, to: f.to, chars: codepointSet(f.chars), keep: codepointSet(f.keep) }));
+	return applyFontFallbacks(renamed, fallbacks);
+}
+
+const codepointSet = (text: string) => new Set([...text].map((ch) => ch.codePointAt(0)!));
 
 /** The ASS renames a font fix makes. */
 export function fontFixRenames(fix: RepairFontFix | undefined): AssFontRename[] {
@@ -2017,12 +2038,11 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 				writeFileSync(item.path, renameAssFonts(readFileSync(item.path, "utf-8"), renamesOf(trackPlan)), "utf-8");
 			}
 		}
-		// A font fix points the target's ASS tracks at fonts the file has, in place of missing ones.
-		const fixRenames = fontFixRenames(plan.fontFix);
-		if (fixRenames.length) {
+		// A font fix points the target's ASS tracks at fonts the file has, in place of missing ones and where a font lacks characters.
+		if (plan.fontFix?.maps.length || plan.fontFix?.fallbacks?.length) {
 			setStep(S_PREPARE, { progress: 54, detail: "Pointing subtitles at the fonts the file has" });
 			for (const item of extracted)
-				if (item.plan.source === "target" && item.kind === "ass" && item.rawText !== undefined) item.rawText = renameAssFonts(item.rawText, fixRenames);
+				if (item.plan.source === "target" && item.kind === "ass" && item.rawText !== undefined) item.rawText = applyFontFix(item.rawText, plan.fontFix);
 			for (const trackPlan of plan.tracks.filter((track) => track.source === "target" && track.mode === "copy")) {
 				const track = findTrack(targetId, trackPlan);
 				if (!isRabbitProcessable(track) || extractedExtension(track) !== ".ass") continue;
@@ -2033,12 +2053,12 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 					checkCancelled();
 					if (extract.code !== 0) throw new Error(`Could not extract subtitle track ${trackPlan.trackId}: ${(extract.stderr || extract.stdout).slice(-500)}`);
 					const text = readFileSync(out, "utf-8");
-					const renamed = renameAssFonts(text, fixRenames);
-					// A track without the missing fonts is copied as it is.
+					const renamed = applyFontFix(text, plan.fontFix);
+					// A track the fix does not change is copied as it is.
 					if (renamed === text) continue;
 					writeFileSync(out, renamed, "utf-8");
 					prepared.push({ plan: trackPlan, path: out });
-				} else writeFileSync(item.path, renameAssFonts(readFileSync(item.path, "utf-8"), fixRenames), "utf-8");
+				} else writeFileSync(item.path, applyFontFix(readFileSync(item.path, "utf-8"), plan.fontFix), "utf-8");
 			}
 		}
 		// Subtitles that do not follow the audio are moved, before any are ended with the video.

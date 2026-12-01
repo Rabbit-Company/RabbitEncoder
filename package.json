@@ -1,6 +1,6 @@
 {
 	"name": "rabbit-encoder",
-	"version": "8.20.3",
+	"version": "8.20.4",
 	"type": "module",
 	"scripts": {
 		"dev": "bun run --watch src/index.ts",

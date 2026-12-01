@@ -5,7 +5,18 @@ import { join } from "path";
 import { getDefaultJobSettings } from "../../src/core/config";
 import { run } from "../../src/core/process";
 import type { AppConfig, FontCheckFile, Job, RepairAuditTrack } from "../../src/core/types";
-import { buildFontCheckPlans, checkFolderFonts, closestFamily, fontKind, summarizeFontCheck, type FontCheckUpload } from "../../src/pipeline/font-check";
+import {
+	buildFontCheckPlans,
+	checkFolderFonts,
+	closestFamily,
+	fileGaps,
+	fontKind,
+	RESTORE,
+	summarizeFontCheck,
+	type CarriedFace,
+	type FontCheckUpload,
+} from "../../src/pipeline/font-check";
+import type { GlyphGap } from "../../src/subtitles/glyph-fallback";
 import { buildRepairMkvpropeditArgs, identifyMatroska, isMetadataOnlyRepair, runRepairJob } from "../../src/pipeline/repair";
 
 const sub = (id: number, language = "ru"): RepairAuditTrack => ({
@@ -167,6 +178,112 @@ describe("font check plans", () => {
 				"--add-attachment",
 				plan.fontFix!.attachments[0]!.file,
 			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("fonts that lack characters", () => {
+	const cps = (text: string) => new Set([...text].map((ch) => ch.codePointAt(0)!));
+	const face = (family: string, now: string, full = now): CarriedFace => ({
+		family,
+		names: [family.toLowerCase()],
+		bold: false,
+		italic: false,
+		codepoints: cps(now),
+		full: cps(full),
+	});
+	const gap = (missing: string, others: string, lines: number[]): GlyphGap => ({
+		font: "noto sans 2",
+		name: "Noto Sans 2",
+		script: "Thai",
+		missing: cps(missing),
+		needed: cps(others + missing),
+		lines: new Set(lines),
+		samples: ["ยา●ซ่า"],
+	});
+
+	test("gives a font Rabbit cut down its characters back when its full copy has them", () => {
+		const { gaps } = fileGaps(new Map([[2, [gap("ยา", "●", [1])]]]), [face("Noto Sans 2", "●", "●ยา")]);
+		expect(gaps[0]).toMatchObject({ has: "●", restorable: true, fits: [] });
+		const bold = { ...face("Noto Sans 2", "●ยา"), names: ["noto sans 2"], bold: true };
+		expect(fileGaps(new Map([[2, [gap("ยา", "", [1])]]]), [face("Noto Sans 2", "●"), bold]).gaps[0]!.restorable).toBeUndefined();
+		const result = summarizeFontCheck("/show", [{ ...file("E01.mkv", [], ["Noto Sans 2"]), gaps }], new Map());
+		expect(result.gaps![0]!.restorable).toBe(1);
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-restore-"));
+		try {
+			const { plans } = buildFontCheckPlans(result, { maps: [], fallbacks: [{ key: gaps[0]!.key, to: RESTORE }], replaceTarget: true }, [], join(root, "work"));
+			expect(plans.map((p) => [p.fonts, p.fontFix])).toEqual([[{ rebuild: true, subset: true }, undefined]]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("finds the carried families that draw the missing letters, judging a face Rabbit makes by its source", () => {
+		const { gaps, details } = fileGaps(new Map([[14, [gap("ยาซ่", "●", [3, 4])]]]), [
+			face("Noto Sans 2", "abc●"),
+			face("Noto Sans Thai", "ก", "ยาซ่abc"),
+			face("Arial", "abc"),
+		]);
+		expect(gaps).toEqual([{ key: "noto sans 2\nThai", tracks: [14], lines: 2, missing: "ซยา่", has: "●", fits: [{ family: "Noto Sans Thai", keep: "●" }] }]);
+		expect(details.get("noto sans 2\nThai")).toEqual({ font: "Noto Sans 2", script: "Thai", samples: ["ยา●ซ่า"] });
+	});
+
+	const withGaps = (name: string, fits: { family: string; keep: string }[], families: string[]): FontCheckFile => ({
+		...file(name, [], families),
+		tracks: [sub(14, "th")],
+		gaps: [{ key: "noto sans 2\nThai", tracks: [14], lines: 3, missing: "ยา", has: "●", fits }],
+	});
+	const result = summarizeFontCheck(
+		"/show",
+		[
+			withGaps("E01.mkv", [{ family: "Noto Sans Thai", keep: "" }], ["Noto Sans 2", "Noto Sans Thai"]),
+			withGaps("E02.mkv", [], ["Noto Sans 2"]),
+			withGaps("E03.mkv", [], ["Noto Sans 2", "Noto Sans Thai"]),
+		],
+		new Map(),
+		new Map([["noto sans 2\nThai", { font: "Noto Sans 2", script: "Thai", samples: ["ยา"] }]]),
+	);
+	result.gaps![0]!.fallbacks.push({ family: "Noto Sans Thai", files: 0, library: { size: 100, keep: "●" } });
+
+	test("sums each gap over the folder", () => {
+		expect(result.gaps).toEqual([
+			{
+				key: "noto sans 2\nThai",
+				font: "Noto Sans 2",
+				script: "Thai",
+				samples: ["ยา"],
+				missing: "ยา",
+				files: 3,
+				lines: 9,
+				languages: ["th"],
+				fallbacks: [
+					{ family: "Noto Sans Thai", files: 1 },
+					{ family: "Noto Sans Thai", files: 0, library: { size: 100, keep: "●" } },
+				],
+			},
+		]);
+	});
+
+	test("draws the text in a carried family, attaches the library one where a video lacks it, and skips a video with a family of that name that cannot", () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-gaps-"));
+		try {
+			const thai = join(root, "th.ttf");
+			writeFileSync(thai, "font");
+			const { plans, unreachable } = buildFontCheckPlans(
+				result,
+				{ maps: [], fallbacks: [{ key: "noto sans 2\nThai", to: "Noto Sans Thai" }], replaceTarget: true },
+				[],
+				join(root, "work"),
+				[{ path: thai, fileName: "th.ttf", family: "Noto Sans Thai", names: ["noto sans thai"] }],
+			);
+			expect(plans.map((p) => [p.targetPath, p.fontFix!.fallbacks, p.fontFix!.attachments.map((a) => a.fileName)])).toEqual([
+				["/show/E01.mkv", [{ from: "Noto Sans 2", to: "Noto Sans Thai", chars: "ยา", keep: "" }], []],
+				["/show/E02.mkv", [{ from: "Noto Sans 2", to: "Noto Sans Thai", chars: "ยา", keep: "●" }], ["th.ttf"]],
+			]);
+			expect(plans[0]!.tracks).toMatchObject([{ source: "target", trackId: 14, mode: "copy" }]);
+			expect(unreachable).toEqual([{ fileName: "E03.mkv", font: "Noto Sans 2", to: "Noto Sans Thai" }]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

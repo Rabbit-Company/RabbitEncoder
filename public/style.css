@@ -6305,6 +6305,35 @@ a.btn {
 	color: var(--green);
 }
 
+.fontcheck-section {
+	margin: 16px 0 8px;
+	color: var(--text-0);
+	font-size: 0.82rem;
+	font-weight: 600;
+}
+
+#fontcheck-results .fontcheck-section:first-child {
+	margin-top: 0;
+}
+
+.fontcheck-gap-script {
+	color: var(--amber);
+	font-size: 0.7rem;
+}
+
+#fontcheck-results .subfiles-font small.fontcheck-gap-detail {
+	grid-column: 1 / -1;
+	margin-top: -4px;
+	overflow-wrap: anywhere;
+	line-height: 1.5;
+}
+
+.fontcheck-gap-sample {
+	display: block;
+	color: var(--text-1);
+	font-size: 0.72rem;
+}
+
 .fontcheck-unreadable {
 	margin-top: 10px;
 	font-size: 0.72rem;

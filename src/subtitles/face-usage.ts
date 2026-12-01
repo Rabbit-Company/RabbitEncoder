@@ -1,4 +1,5 @@
 import { normalizeFontName } from "./ass-classifier";
+import { assDialogueLines, drawnText } from "./ass-runs";
 
 export type FaceStyle = "regular" | "bold" | "italic" | "bold italic";
 
@@ -9,47 +10,8 @@ export interface FaceUsage {
 	codepoints: Set<number>;
 }
 
-interface StyleFont {
-	font: string;
-	bold: boolean;
-	italic: boolean;
-}
-
 export function faceStyle(bold: boolean, italic: boolean): FaceStyle {
 	return bold && italic ? "bold italic" : bold ? "bold" : italic ? "italic" : "regular";
-}
-
-/** libass reads -1 and 1 as bold, 0 as regular and anything larger as a weight. */
-function isBold(value: number): boolean {
-	return value === -1 || value === 1 || value >= 600;
-}
-
-function readStyles(lines: string[]): Map<string, StyleFont> {
-	const styles = new Map<string, StyleFont>();
-	let section = "";
-	let format: string[] = [];
-	for (const raw of lines) {
-		const line = raw.trim();
-		if (line.startsWith("[") && line.endsWith("]")) {
-			section = line.slice(1, -1).trim().toLowerCase();
-			continue;
-		}
-		if (section !== "v4+ styles" && section !== "v4 styles") continue;
-		const colon = line.indexOf(":");
-		if (colon < 0) continue;
-		const key = line.slice(0, colon).trim().toLowerCase();
-		const values = line
-			.slice(colon + 1)
-			.split(",")
-			.map((v) => v.trim());
-		if (key === "format") format = values.map((v) => v.toLowerCase());
-		else if (key === "style" && format.length) {
-			const d: Record<string, string> = {};
-			format.forEach((k, i) => (d[k] = values[i] ?? ""));
-			styles.set(d.name ?? "", { font: d.fontname ?? "", bold: isBold(Number(d.bold) || 0), italic: (Number(d.italic) || 0) !== 0 });
-		}
-	}
-	return styles;
 }
 
 /**
@@ -78,59 +40,8 @@ export function faceUsage(texts: readonly string[]): Map<string, FaceUsage> {
 		for (const cp of codepoints) entry.codepoints.add(cp);
 	};
 
-	for (const doc of texts) {
-		const lines = doc.split(/\r?\n/);
-		const styles = readStyles(lines);
-		let section = "";
-		let format: string[] = [];
-		for (const raw of lines) {
-			const line = raw.trim();
-			if (line.startsWith("[") && line.endsWith("]")) {
-				section = line.slice(1, -1).trim().toLowerCase();
-				continue;
-			}
-			if (section !== "events") continue;
-			const colon = line.indexOf(":");
-			if (colon < 0) continue;
-			const key = line.slice(0, colon).trim().toLowerCase();
-			if (key === "format") {
-				format = line
-					.slice(colon + 1)
-					.split(",")
-					.map((v) => v.trim().toLowerCase());
-				continue;
-			}
-			if (key !== "dialogue" || !format.length) continue;
-			const fields = line.slice(colon + 1).split(",");
-			const textAt = format.indexOf("text");
-			const styleAt = format.indexOf("style");
-			if (textAt < 0 || fields.length < format.length) continue;
-			const text = fields.slice(textAt).join(",");
-			const styleName = (fields[styleAt] ?? "").trim().replace(/^\*/, "");
-			const base = styles.get(styleName) ?? styles.get("Default");
-			if (!base) continue;
-
-			let { font, bold, italic } = base;
-			let drawing = false;
-			for (const m of text.matchAll(/\{([^}]*)\}|([^{]+)/g)) {
-				if (m[1] !== undefined) {
-					for (const tag of m[1].split("\\").slice(1)) {
-						const t = tag.trim();
-						let v: RegExpMatchArray | null;
-						if ((v = t.match(/^fn(.*)$/))) font = v[1]!.trim() || base.font;
-						else if ((v = t.match(/^b(\d*)$/))) bold = v[1] ? isBold(Number(v[1])) : base.bold;
-						else if ((v = t.match(/^i(\d*)$/))) italic = v[1] ? Number(v[1]) !== 0 : base.italic;
-						else if ((v = t.match(/^p(\d+)$/))) drawing = Number(v[1]) > 0;
-						else if ((v = t.match(/^r(.*)$/))) {
-							const reset = styles.get(v[1]!.trim()) ?? base;
-							({ font, bold, italic } = reset);
-						}
-					}
-				} else if (!drawing) {
-					use(font, bold, italic, m[2]!.replace(/\\[Nn]/g, " ").replace(/\\h/g, " "));
-				}
-			}
-		}
-	}
+	for (const doc of texts)
+		for (const line of assDialogueLines(doc))
+			for (const piece of line.pieces) if (piece.kind === "text" && !piece.drawing) use(piece.font, piece.bold, piece.italic, drawnText(piece.raw));
 	return usage;
 }

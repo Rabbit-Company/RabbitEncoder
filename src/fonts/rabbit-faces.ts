@@ -262,7 +262,8 @@ function styleOfFile(fileName: string, family: string, recipe: FaceRecipe): Face
 }
 
 /** A recipe for a face attached before recipes were stored: the group face of its family, in the group's look. */
-function legacyRecipe(group: string, family: string): FaceRecipe | null {
+/** The recipe a face Rabbit made before recipes were stored most likely had: the group's face of that family, in the group's current look. */
+export function legacyRecipe(group: string, family: string): FaceRecipe | null {
 	const fam = fontRegistry.findFamily(group);
 	const base = normalizeFontName(family.replace(/ \d+$/, ""));
 	const face = fam?.faces.find((f) => !f.italic && normalizeFontName(f.family) === base);
