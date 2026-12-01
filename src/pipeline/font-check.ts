@@ -1,5 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "fs";
-import { basename, join } from "path";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "fs";
+import { basename, extname, join } from "path";
 import { randomUUID } from "crypto";
 import { mapPool } from "../core/concurrency";
 import { CancelledError, run } from "../core/process";
@@ -7,22 +7,25 @@ import type {
 	FontCheckFallback,
 	FontCheckFile,
 	FontCheckFileGap,
+	FontCheckFileUnused,
 	FontCheckGap,
 	FontCheckJobRequest,
 	FontCheckMissing,
 	FontCheckResult,
+	FontCheckUnused,
 	RepairPlan,
 	SubtitleAddFont,
 	SubtitleFileFontSource,
 } from "../core/types";
 import { originalPath, readOriginalMarker } from "../fonts/font-cut";
 import { readFontMarks } from "../fonts/font-instance";
-import { fontRegistry } from "../fonts/fonts";
+import { FONT_EXTS, fontRegistry } from "../fonts/fonts";
 import { isRabbitGroupFace } from "../fonts/inject";
 import { legacyRecipe } from "../fonts/rabbit-faces";
 import { readFontCoverage } from "../fonts/glyph-coverage";
 import { faceCandidateKeys, type ScriptName } from "../fonts/script-detect";
 import { extractUsedFonts, normalizeFontName } from "../subtitles/ass-classifier";
+import { faceUsage } from "../subtitles/face-usage";
 import { applyFontFallbacks, findGlyphGaps, undrawnByLine, type GlyphGap } from "../subtitles/glyph-fallback";
 import { auditTrack, identifyMatroska, sanitizeRepairPlan } from "./repair";
 import { readInputFonts, type InputFont } from "./repair-fonts";
@@ -237,6 +240,32 @@ export function fileGaps(
 	return { gaps, details };
 }
 
+/**
+ * The font families a video carries that no line of `texts` draws text in,
+ * every face of the family together. A family with one face in use keeps all
+ * of them, as bold and italic overrides decide which face libass picks.
+ */
+export function unusedFamilies(
+	fonts: readonly Pick<InputFont, "id" | "fileName" | "family" | "names" | "path">[],
+	texts: readonly string[],
+): FontCheckFileUnused[] {
+	const usage = faceUsage(texts);
+	const families = new Map<string, FontCheckFileUnused & { used: boolean }>();
+	for (const font of fonts) {
+		const key = normalizeFontName(font.family);
+		let entry = families.get(key);
+		if (!entry) families.set(key, (entry = { key, family: font.family, attachments: [], size: 0, used: false }));
+		entry.attachments.push({ id: font.id, fileName: font.fileName });
+		try {
+			entry.size += statSync(font.path).size;
+		} catch {
+			/* an unreadable copy adds nothing */
+		}
+		if (font.names.some((name) => usage.has(name))) entry.used = true;
+	}
+	return [...families.values()].filter((f) => !f.used).map(({ used, ...family }) => family);
+}
+
 /** The fonts one video's ASS tracks use that it does not carry, and text the fonts it carries cannot draw, read from its whole subtitle text. */
 export async function checkFileFonts(
 	path: string,
@@ -251,7 +280,9 @@ export async function checkFileFonts(
 	const spellings = new Map<string, string>();
 	const details = new Map<string, GapDetail>();
 	const ass = tracks.filter((t) => t.type === "subtitles" && isAssCodec(t.properties.codec_id));
-	if (!ass.length) return { file, spellings, details };
+	// A video without ASS still has fonts to read when it carries some, as none of them is used.
+	const carriesFonts = (identified.attachments ?? []).some((a) => FONT_EXTS.has(extname(a.file_name).toLowerCase()));
+	if (!ass.length && !carriesFonts) return { file, spellings, details };
 
 	const dir = join(tempDir, randomUUID());
 	mkdirSync(dir, { recursive: true });
@@ -261,7 +292,9 @@ export async function checkFileFonts(
 		const attached = new Set(fonts.flatMap((f) => f.names));
 		// One mkvextract pass reads every ASS track, as the file is read through once either way.
 		const outOf = (id: number) => join(dir, `track_${id}.ass`);
-		const extract = await run(["mkvextract", path, "tracks", ...ass.map((t) => `${t.id}:${outOf(t.id)}`)], { signal });
+		const extract = ass.length
+			? await run(["mkvextract", path, "tracks", ...ass.map((t) => `${t.id}:${outOf(t.id)}`)], { signal })
+			: { code: 0, stdout: "", stderr: "" };
 		if (signal?.aborted) throw new CancelledError();
 		if (extract.code !== 0 && extract.code !== 1) {
 			file.error = `Could not read its subtitles: ${(extract.stderr || extract.stdout).trim().slice(-200)}`;
@@ -281,6 +314,11 @@ export async function checkFileFonts(
 			if (gaps.length) gapsByTrack.set(track.id, gaps);
 		}
 		file.missing = [...used].filter((name) => !attached.has(name)).sort();
+		// Fonts are only called unused when every subtitle track could be read.
+		if (texts.size === ass.length) {
+			const unused = unusedFamilies(fonts, [...texts.values()]);
+			if (unused.length) file.unused = unused;
+		}
 		if (gapsByTrack.size) {
 			const read = fileGaps(gapsByTrack, faces, texts, library);
 			file.gaps = read.gaps;
@@ -355,8 +393,23 @@ export function summarizeFontCheck(
 		files,
 		missing: [...missing.values()].sort((a, b) => b.files - a.files || a.name.localeCompare(b.name)),
 		...(files.some((file) => file.gaps?.length) ? { gaps: summarizeGaps(files, details, library) } : {}),
+		...(files.some((file) => file.unused?.length) ? { unused: summarizeUnused(files) } : {}),
 		families: carried,
 	};
+}
+
+/** Each unused family across the folder, the one taking the most space first. */
+function summarizeUnused(files: FontCheckFile[]): FontCheckUnused[] {
+	const unused = new Map<string, FontCheckUnused>();
+	for (const file of files) {
+		for (const family of file.unused ?? []) {
+			const entry = unused.get(family.key) ?? { key: family.key, family: family.family, files: 0, size: 0 };
+			entry.files++;
+			entry.size += family.size;
+			unused.set(family.key, entry);
+		}
+	}
+	return [...unused.values()].sort((a, b) => b.size - a.size || a.family.localeCompare(b.family));
 }
 
 const SCRIPT_NAMES: Record<string, ScriptName> = {
@@ -546,11 +599,13 @@ function byFamily(fonts: SubtitleFileFontSource[]): Map<string, SubtitleFileFont
  * carries. A video that lacks it gets the uploaded or library font of that
  * family attached instead. A fallback draws text a carried font cannot in a
  * family the video carries that can, or in a library family it lacks, which
- * is attached. Videos a fix cannot reach are left as they are.
+ * is attached. Unused families chosen for removal leave every video that
+ * carries them unused, unless another fix of that video points text at them.
+ * Videos a fix cannot reach are left as they are.
  */
 export function buildFontCheckPlans(
 	result: FontCheckResult,
-	request: Pick<FontCheckJobRequest, "maps" | "replaceTarget"> & Partial<Pick<FontCheckJobRequest, "library" | "fallbacks">>,
+	request: Pick<FontCheckJobRequest, "maps" | "replaceTarget"> & Partial<Pick<FontCheckJobRequest, "library" | "fallbacks" | "remove">>,
 	uploads: FontCheckUpload[],
 	workRoot: string,
 	library: SubtitleFileFontSource[] = [],
@@ -563,7 +618,7 @@ export function buildFontCheckPlans(
 	const unreachable: { fileName: string; font: string; to: string }[] = [];
 	const gapOf = new Map((result.gaps ?? []).map((g) => [g.key, g]));
 	for (const file of result.files) {
-		if (file.error || (!file.missing.length && !file.gaps?.length)) continue;
+		if (file.error || (!file.missing.length && !file.gaps?.length && !file.unused?.length)) continue;
 		const attach = new Map<string, SubtitleFileFontSource>();
 		const maps: { from: string; to: string }[] = [];
 		const fallbacks: { from: string; to: string; chars: string; keep: string }[] = [];
@@ -608,7 +663,12 @@ export function buildFontCheckPlans(
 				for (const font of brought) attach.set(font.path, font);
 			} else unreachable.push({ fileName: file.fileName, font: nameOf.get(key) ?? key, to: map.to });
 		}
-		if (!maps.length && !attach.size && !fallbacks.length && !restore) continue;
+		// A family another fix of the video points text at is in use after all.
+		const pointedAt = new Set([...maps, ...fallbacks].map((fix) => normalizeFontName(fix.to)));
+		const remove = (file.unused ?? [])
+			.filter((family) => request.remove?.includes(family.key) && !pointedAt.has(family.key))
+			.flatMap((family) => family.attachments);
+		if (!maps.length && !attach.size && !fallbacks.length && !restore && !remove.length) continue;
 
 		const workDir = join(workRoot, randomUUID());
 		mkdirSync(workDir, { recursive: true });
@@ -642,7 +702,7 @@ export function buildFontCheckPlans(
 						isOriginal: track.isOriginal,
 						isCommentary: track.isCommentary,
 					})),
-				fontFix: { maps, ...(fallbacks.length ? { fallbacks } : {}), attachments, workDir },
+				fontFix: { maps, ...(fallbacks.length ? { fallbacks } : {}), ...(remove.length ? { remove } : {}), attachments, workDir },
 				// The font pass gives a font Rabbit cut down the characters the text needs from its full copy.
 				...(restore ? { fonts: { rebuild: true as const, subset: true } } : {}),
 			}),

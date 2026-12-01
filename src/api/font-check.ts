@@ -147,7 +147,13 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 				if (!gap || !known) throw new Error("Invalid font fallback");
 				return { key: gap.key, to };
 			});
-			if (!uploads.length && !maps.length && !library.length && !fallbacks.length) throw new Error("Choose a fix for at least one font");
+			if (raw.remove !== undefined && (!Array.isArray(raw.remove) || raw.remove.length > 300)) throw new Error("Invalid fonts to remove");
+			const unusedKeys = new Set((result.unused ?? []).map((u) => u.key));
+			const remove = (raw.remove ?? []).map((key) => {
+				if (typeof key !== "string" || !unusedKeys.has(key)) throw new Error("A font to remove is not one the check found unused");
+				return key;
+			});
+			if (!uploads.length && !maps.length && !library.length && !fallbacks.length && !remove.length) throw new Error("Choose a fix for at least one font");
 			const wanted = new Set(
 				[...library.map((l) => l.family), ...maps.map((m) => m.to), ...fallbacks.filter((f) => f.to !== RESTORE).map((f) => f.to)].map(normalizeFontName),
 			);
@@ -158,7 +164,7 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 			workRoot = join(config.tempDir, "font-fix", randomUUID());
 			const { plans, unreachable } = buildFontCheckPlans(
 				result,
-				{ maps, library, fallbacks, replaceTarget: raw.replaceTarget !== false },
+				{ maps, library, fallbacks, remove, replaceTarget: raw.replaceTarget !== false },
 				uploads,
 				workRoot,
 				libraryFonts,

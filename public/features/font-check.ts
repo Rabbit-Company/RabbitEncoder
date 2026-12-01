@@ -1,4 +1,4 @@
-import type { FontCheckGap, FontCheckMissing, FontCheckProgress, FontCheckResult, SubtitleFileFontSource } from "../types";
+import type { FontCheckGap, FontCheckMissing, FontCheckProgress, FontCheckResult, FontCheckUnused, SubtitleFileFontSource } from "../types";
 import { cancelFontCheck, createFontCheckJobs, fetchFontCheck, fetchFonts, startFontCheck, uploadLibraryFont, uploadSubtitleFont } from "../api/client";
 import { buttonById, byId, inputById } from "../shared/dom";
 import { errorMessage } from "../shared/errors";
@@ -33,6 +33,8 @@ const uploads = new Map<string, SubtitleFileFontSource>();
 const fixes = new Map<string, Fix>();
 /** The family each gap's text is drawn in instead, by gap key. */
 const gapFixes = new Map<string, string>();
+/** Unused families to remove, by key. */
+const removals = new Set<string>();
 
 const escapeHtml = (value: unknown): string =>
 	String(value ?? "")
@@ -144,6 +146,7 @@ function reach(): { files: number; unreachable: number } {
 			if (gap.fits.some((f) => normalize(f.family) === normalize(to))) fixed = true;
 			else unreachable++;
 		}
+		if (file.unused?.some((family) => removals.has(family.key))) fixed = true;
 		if (fixed) files++;
 	}
 	return { files, unreachable };
@@ -275,6 +278,32 @@ function gapRow(gap: FontCheckGap): string {
 	</div>`;
 }
 
+function unusedRow(family: FontCheckUnused): string {
+	const total = result?.files.length ?? 0;
+	const chosen = removals.has(family.key);
+	return `<div class="subfiles-font fontcheck-unused${chosen ? " is-chosen" : ""}">
+		<span class="subfiles-font-name">${escapeHtml(family.family)}</span>
+		<span class="subfiles-font-used">${family.files === total ? "every video" : plural(family.files, "video")}</span>
+		<span class="fontcheck-unused-size">${size(family.size)}</span>
+		<span class="subfiles-font-actions">
+			<label class="toggle-label"><input type="checkbox" data-fontcheck-remove="${escapeHtml(family.key)}" ${chosen ? "checked" : ""} ${queueing ? "disabled" : ""} />&nbsp;Remove</label>
+		</span>
+	</div>`;
+}
+
+function unusedHtml(): string {
+	const unused = result?.unused ?? [];
+	if (!unused.length) return "";
+	const all = unused.every((family) => removals.has(family.key));
+	const total = unused.reduce((sum, family) => sum + family.size, 0);
+	return `<h3 class="fontcheck-section">Fonts no subtitle uses</h3>
+		<p class="fontcheck-note">No line of these videos draws text in these fonts, so they only take space. A family stays whole while any of its faces is used. Removing them changes the videos in place without a remux, unless another fix remuxes them anyway. A font another fix points text at stays in that video.</p>
+		<div class="fontcheck-bulk">
+			<button class="btn btn-ghost btn-sm" type="button" data-fontcheck-remove-all ${queueing ? "disabled" : ""}>${all ? "Keep all" : `Remove all (${size(total)})`}</button>
+		</div>
+		<div class="subfiles-font-list">${unused.map(unusedRow).join("")}</div>`;
+}
+
 function gapsHtml(): string {
 	const gaps = result?.gaps ?? [];
 	if (!gaps.length) return "";
@@ -300,10 +329,12 @@ function renderResults(): void {
 			? { text: `${plural(result.missing.length, "font")} missing in ${plural(lacking.length, "video")}`, className: "has-outliers" }
 			: { text: "No fonts missing", className: "all-matching" },
 	];
+	const unused = result.unused ?? [];
 	if (gaps.length) {
 		const fonts = new Set(gaps.map((gap) => normalize(gap.font))).size;
 		parts.push({ text: `${plural(fonts, "font")} lack${fonts === 1 ? "s" : ""} characters`, className: "has-outliers" });
 	}
+	if (unused.length) parts.push({ text: `${plural(unused.length, "unused font")}, ${size(unused.reduce((sum, family) => sum + family.size, 0))}` });
 	if (unreadable.length) parts.push({ text: `${unreadable.length} could not be read` });
 	byId("fontcheck-summary").innerHTML = parts.map((part) => `<span class="${part.className ?? ""}">${escapeHtml(part.text)}</span>`).join("");
 	const { unreachable } = reach();
@@ -322,11 +353,12 @@ function renderResults(): void {
 				<label class="btn btn-ghost btn-sm${queueing || addingToLibrary ? " is-disabled" : ""}" title="Store font files in the font library, where every Font Check can attach them">${addingToLibrary ? "Adding..." : "Add to library..."}<input type="file" accept=".ttf,.otf,.ttc,.otc" multiple data-fontcheck-library hidden ${queueing || addingToLibrary ? "disabled" : ""}></label>
 			</div>
 			<div class="subfiles-font-list">${result.missing.map(fontRow).join("")}</div>`
-			: gaps.length
+			: gaps.length || unused.length
 				? ""
 				: '<div class="repair-audit-match">Every font the subtitles use is attached to its video and has every character they draw in it.</div>'
 	}
 	${gapsHtml()}
+	${unusedHtml()}
 	${unreachable ? `<div class="repair-pair-warning">${plural(unreachable, "video")} lack${unreachable === 1 ? "s" : ""} the font chosen for a fix, so ${unreachable === 1 ? "it stays" : "they stay"} as ${unreachable === 1 ? "it is" : "they are"} for that font.</div>` : ""}
 	${unreadable.length ? `<details class="fontcheck-unreadable"><summary>${plural(unreadable.length, "video")} could not be read</summary><ul>${unreadable.map((file) => `<li><strong>${escapeHtml(file.fileName)}</strong> ${escapeHtml(file.error)}</li>`).join("")}</ul></details>` : ""}`;
 	renderQueueButton();
@@ -392,6 +424,7 @@ function reset(): void {
 	uploads.clear();
 	fixes.clear();
 	gapFixes.clear();
+	removals.clear();
 }
 
 export function openFontCheck(): void {
@@ -488,7 +521,11 @@ async function upload(key: string, file: File): Promise<void> {
 export function handleFontCheckChange(event: Event): void {
 	const target = event.target;
 	if (queueing) return;
-	if (target instanceof HTMLSelectElement && target.dataset.fontcheckGap !== undefined) {
+	if (target instanceof HTMLInputElement && target.dataset.fontcheckRemove !== undefined) {
+		if (target.checked) removals.add(target.dataset.fontcheckRemove);
+		else removals.delete(target.dataset.fontcheckRemove);
+		renderResults();
+	} else if (target instanceof HTMLSelectElement && target.dataset.fontcheckGap !== undefined) {
 		if (target.value) gapFixes.set(target.dataset.fontcheckGap, target.value);
 		else gapFixes.delete(target.dataset.fontcheckGap);
 		renderResults();
@@ -507,6 +544,15 @@ export function handleFontCheckChange(event: Event): void {
 }
 
 export function handleFontCheckClick(event: MouseEvent): void {
+	const removeAll = event.target instanceof Element ? event.target.closest("[data-fontcheck-remove-all]") : null;
+	if (removeAll && !queueing && result) {
+		const unused = result.unused ?? [];
+		const all = unused.every((family) => removals.has(family.key));
+		removals.clear();
+		if (!all) for (const family of unused) removals.add(family.key);
+		renderResults();
+		return;
+	}
 	const bulk = event.target instanceof Element ? event.target.closest("[data-fontcheck-bulk]") : null;
 	if (!bulk || queueing || !result) return;
 	const to = (byId("fontcheck-bulk-target") as HTMLSelectElement).value;
@@ -528,6 +574,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		maps: chosen.flatMap(([key, fix]) => (fix.kind === "map" ? [{ key, to: fix.to }] : [])),
 		library: chosen.flatMap(([key, fix]) => (fix.kind === "library" ? [{ key, family: fix.family }] : [])),
 		fallbacks: [...gapFixes].map(([key, to]) => ({ key, to })),
+		remove: [...removals],
 		replaceTarget: (byId("fontcheck-save-mode") as HTMLSelectElement).value === "existing",
 	};
 	// An upload a mapping points at travels with it.
@@ -549,6 +596,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		fixes.clear();
 		uploads.clear();
 		gapFixes.clear();
+		removals.clear();
 		void update().catch(() => {});
 	} catch (error) {
 		setError(errorMessage(error));

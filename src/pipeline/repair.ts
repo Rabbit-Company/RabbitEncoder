@@ -1002,8 +1002,15 @@ function sanitizeFontFix(raw: unknown): RepairFontFix | null {
 		if (!file || !fileName || fileName.includes("/") || !file.startsWith(`${workDir}/`)) throw new Error("Invalid font attachment");
 		return { file, fileName, names: Array.isArray(font.names) ? font.names.filter((n): n is string => typeof n === "string").slice(0, 50) : [] };
 	});
-	if (!maps.length && !attachments.length && !fallbacks.length) return null;
-	return { maps, ...(fallbacks.length ? { fallbacks } : {}), attachments, workDir };
+	if (fix.remove !== undefined && (!Array.isArray(fix.remove) || fix.remove.length > 300)) throw new Error("Invalid fonts to remove");
+	const remove = (fix.remove ?? []).map((item) => {
+		const id = Number(item?.id);
+		const fileName = checkedText(item?.fileName, 255);
+		if (!Number.isInteger(id) || id < 1 || !fileName) throw new Error("Invalid font to remove");
+		return { id, fileName };
+	});
+	if (!maps.length && !attachments.length && !fallbacks.length && !remove.length) return null;
+	return { maps, ...(fallbacks.length ? { fallbacks } : {}), ...(remove.length ? { remove } : {}), attachments, workDir };
 }
 
 /** A font fix's renames, then its fallbacks, applied to one ASS document. */
@@ -1281,6 +1288,8 @@ export function buildRepairMkvpropeditArgs(path: string, plan: RepairPlan, targe
 			`flag-commentary=${track.isCommentary ? 1 : 0}`,
 		);
 	}
+	// Selectors count attachments as the file had them, so removals and additions do not shift each other.
+	for (const font of plan.fontFix?.remove ?? []) args.push("--delete-attachment", String(font.id));
 	args.push(...fontFixAttachmentArgs(plan.fontFix, true));
 	return args;
 }
@@ -1686,7 +1695,8 @@ export function buildRepairMkvmergeArgs(options: {
 		targetAudioTrack(target, track);
 		if (trimmedIndex(track.trackId) < 0) args.push(...audioTrackOptions(track));
 	}
-	if (rabbitFaces && !rewriteAttachments) args.push(...dropAttachmentArgs(rabbitFaces.dropTargetAttachmentIds));
+	if (!rewriteAttachments)
+		args.push(...dropAttachmentArgs([...(rabbitFaces?.dropTargetAttachmentIds ?? []), ...(plan.fontFix?.remove ?? []).map((font) => font.id)]));
 	args.push(plan.targetPath);
 
 	// Passing through, a source brings only attachments no earlier input has under the same name.
@@ -1860,6 +1870,11 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 				`Source and target durations differ (${durationSeconds(sourceIds[index]!).toFixed(1)}s vs ${durationSeconds(targetId).toFixed(1)}s). Refusing to combine unrelated files.`,
 			);
 		});
+		// Fonts to remove were chosen by ID, which only means the same font while the file has not changed.
+		for (const font of plan.fontFix?.remove ?? []) {
+			if ((targetId.attachments ?? []).some((a) => a.id === font.id && a.file_name === font.fileName)) continue;
+			throw new Error(`The fonts of ${basename(plan.targetPath)} changed after the check, so ${font.fileName} was not removed. Check the fonts again.`);
+		}
 		const identifiedFor = (track: RepairSubtitleTrackPlan) => (track.source === "target" ? targetId : sourceIds[sourceIndexOf(track)]!);
 		const inputFor = (track: RepairSubtitleTrackPlan) => (track.source === "target" ? plan.targetPath : sources[sourceIndexOf(track)]!.path);
 		for (const trackPlan of plan.tracks) findTrack(identifiedFor(trackPlan), trackPlan);
@@ -2302,6 +2317,8 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 		});
 		checkCancelled();
 
+		const removed = new Set((plan.fontFix?.remove ?? []).map((font) => font.fileName.toLowerCase()));
+		if (keptAttachments && removed.size) keptAttachments = keptAttachments.filter((a) => !removed.has(a.fileName.toLowerCase()));
 		const metadataOnly = isMetadataOnlyRepair(plan, targetId) && prepared.length === 0 && !fontsChanged;
 		setStep(S_MUX, { status: "active", progress: 10, detail: metadataOnly ? "Creating safe metadata-edit copy" : "Copying streams without video encoding" });
 		updateJob({ status: "muxing" });
@@ -2358,6 +2375,10 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 		const attachedNames = new Set((verified.attachments || []).map((attachment) => attachment.file_name));
 		const notAttached = (plan.fontFix?.attachments ?? []).find((font) => !attachedNames.has(font.fileName));
 		if (notAttached) throw new Error(`Verification failed: ${notAttached.fileName} was not attached`);
+		const added = new Set([...(plan.fontFix?.attachments ?? []).map((font) => font.fileName), ...(rabbitFaces?.faces ?? []).map((face) => face.fileName)]);
+		const onlyOne = (name: string) => (targetId.attachments ?? []).filter((a) => a.file_name === name).length === 1;
+		const stillThere = (plan.fontFix?.remove ?? []).find((font) => !added.has(font.fileName) && onlyOne(font.fileName) && attachedNames.has(font.fileName));
+		if (stillThere) throw new Error(`Verification failed: ${stillThere.fileName} was not removed`);
 
 		const parsed = parsePath(plan.targetPath);
 		const finalPath = plan.replaceTarget ? plan.targetPath : resolveUniqueOutputPath(parsed.dir, `${parsed.name}.repaired.mkv`);

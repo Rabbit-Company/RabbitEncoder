@@ -6328,6 +6328,23 @@ a.btn {
 	line-height: 1.5;
 }
 
+.fontcheck-note {
+	margin: 0 0 8px;
+	color: var(--text-2);
+	font-size: 0.72rem;
+	line-height: 1.45;
+}
+
+.fontcheck-unused-size {
+	color: var(--text-2);
+	font-family: var(--font-mono);
+	font-size: 0.66rem;
+}
+
+#fontcheck-results .subfiles-font.fontcheck-unused.is-chosen {
+	border-color: rgba(240, 168, 48, 0.35);
+}
+
 .fontcheck-gap-sample {
 	display: block;
 	color: var(--text-1);

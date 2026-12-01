@@ -1588,8 +1588,29 @@ export interface FontCheckFile {
 	tracks: RepairAuditTrack[];
 	/** Fonts it carries that lack characters its subtitles draw in them. */
 	gaps?: FontCheckFileGap[];
+	/** Font families it carries that no subtitle line draws text in, with their attachments. */
+	unused?: FontCheckFileUnused[];
 	/** Why its subtitles could not be read. */
 	error?: string;
+}
+
+export interface FontCheckFileUnused {
+	/** Normalized family. */
+	key: string;
+	family: string;
+	attachments: { id: number; fileName: string }[];
+	/** Bytes the attachments take. */
+	size: number;
+}
+
+/** A font family some videos carry that none of their subtitle lines draw text in. */
+export interface FontCheckUnused {
+	key: string;
+	family: string;
+	/** Videos that carry it unused. */
+	files: number;
+	/** Bytes it takes in all of them. */
+	size: number;
 }
 
 /** Text of one video drawn in a font it carries that cannot draw all of it. */
@@ -1663,6 +1684,7 @@ export interface FontCheckResult {
 	files: FontCheckFile[];
 	missing: FontCheckMissing[];
 	gaps?: FontCheckGap[];
+	unused?: FontCheckUnused[];
 	families: { family: string; files: number }[];
 }
 
@@ -1683,5 +1705,7 @@ export interface FontCheckJobRequest {
 	library?: { key: string; family: string }[];
 	/** Text a carried font cannot draw, to draw in another font, or "__restore__" to give the font its characters back, by gap key. */
 	fallbacks?: { key: string; to: string }[];
+	/** Families no subtitle line uses to remove, by key. */
+	remove?: string[];
 	replaceTarget: boolean;
 }

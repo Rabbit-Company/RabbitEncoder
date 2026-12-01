@@ -12,6 +12,7 @@ import {
 	fileGaps,
 	fontKind,
 	RESTORE,
+	unusedFamilies,
 	summarizeFontCheck,
 	type CarriedFace,
 	type FontCheckUpload,
@@ -321,6 +322,105 @@ describe("fonts that lack characters", () => {
 	});
 });
 
+describe("fonts no subtitle uses", () => {
+	const ass = (events: string[]) =>
+		[
+			"[V4+ Styles]",
+			"Format: Name, Fontname, Bold, Italic",
+			"Style: Default,Gandhi Sans,0,0",
+			"Style: Unused,Calligrapher,0,0",
+			"[Events]",
+			"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+			...events.map((e) => `Dialogue: 0,0:00:00.00,0:00:01.00,${e}`),
+		].join("\n");
+
+	test("finds whole families no line draws text in", () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-unused-"));
+		try {
+			const font = (id: number, fileName: string, family: string, names: string[]) => {
+				const path = join(root, fileName);
+				writeFileSync(path, "x".repeat(id * 10));
+				return { id, fileName, family, names, path };
+			};
+			const fonts = [
+				font(1, "gandhi.ttf", "Gandhi Sans", ["gandhi sans", "gandhi sans regular"]),
+				font(2, "gandhi-bold.ttf", "Gandhi Sans", ["gandhi sans", "gandhi sans bold"]),
+				font(3, "calli.ttf", "Calligrapher", ["calligrapher"]),
+				font(4, "arial.ttf", "Arial", ["arial"]),
+				font(5, "arial-bold.ttf", "Arial", ["arial", "arial bold"]),
+				font(6, "comic.ttf", "Comic Sans MS", ["comic sans ms"]),
+			];
+			// The Unused style is only named by a comment and an empty line, and Comic Sans only by a drawing.
+			const text = `${ass(["Default,,0,0,0,,Hello {\\fnArial}there", "Unused,,0,0,0,,", "Default,,0,0,0,,{\\fnComic Sans MS\\p1}m 0 0 l 1 1"])}\nComment: 0,0:00:00.00,0:00:01.00,Unused,,0,0,0,,hidden`;
+			expect(unusedFamilies(fonts, [text])).toEqual([
+				{ key: "calligrapher", family: "Calligrapher", attachments: [{ id: 3, fileName: "calli.ttf" }], size: 30 },
+				{ key: "comic sans ms", family: "Comic Sans MS", attachments: [{ id: 6, fileName: "comic.ttf" }], size: 60 },
+			]);
+			// With no subtitles at all, nothing is used.
+			expect(unusedFamilies(fonts, []).map((f) => [f.key, f.attachments.length, f.size])).toEqual([
+				["gandhi sans", 2, 30],
+				["calligrapher", 1, 30],
+				["arial", 2, 90],
+				["comic sans ms", 1, 60],
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("removes a chosen family from every video that carries it unused, except where another fix points text at it", () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-remove-"));
+		try {
+			const unused = (key: string, family: string, id: number) => ({ key, family, attachments: [{ id, fileName: `${key}.ttf` }], size: 100 });
+			const result = summarizeFontCheck(
+				"/show",
+				[
+					{ ...file("E01.mkv", [], ["Arial", "Comic Sans MS"]), unused: [unused("arial", "Arial", 3), unused("comic sans ms", "Comic Sans MS", 4)] },
+					{ ...file("E02.mkv", ["calligrapher"], ["Arial"]), unused: [unused("arial", "Arial", 1)] },
+					file("E03.mkv", [], ["Arial"]),
+				],
+				new Map([["calligrapher", "Calligrapher"]]),
+			);
+			expect(result.unused).toEqual([
+				{ key: "arial", family: "Arial", files: 2, size: 200 },
+				{ key: "comic sans ms", family: "Comic Sans MS", files: 1, size: 100 },
+			]);
+			const { plans } = buildFontCheckPlans(
+				result,
+				{ maps: [{ key: "calligrapher", to: "Arial" }], remove: ["arial", "comic sans ms"], replaceTarget: true },
+				[],
+				join(root, "work"),
+			);
+			expect(plans.map((p) => [p.targetPath, p.fontFix!.remove, p.fontFix!.maps])).toEqual([
+				[
+					"/show/E01.mkv",
+					[
+						{ id: 3, fileName: "arial.ttf" },
+						{ id: 4, fileName: "comic sans ms.ttf" },
+					],
+					[],
+				],
+				["/show/E02.mkv", undefined, [{ from: "Calligrapher", to: "Arial" }]],
+			]);
+			const target = {
+				tracks: [
+					{ id: 0, type: "video", codec: "AV1", properties: {} },
+					{
+						id: 2,
+						type: "subtitles",
+						codec: "SubStationAlpha",
+						properties: { codec_id: "S_TEXT/ASS", language: "rus", language_ietf: "ru", track_name: "Full Subtitles" },
+					},
+				],
+			};
+			expect(isMetadataOnlyRepair(plans[0]!, target)).toBe(true);
+			expect(buildRepairMkvpropeditArgs("/tmp/staged.mkv", plans[0]!, target).slice(2)).toEqual(["--delete-attachment", "3", "--delete-attachment", "4"]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
 const LIBERATION = "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf";
 const LIBERATION_MONO = "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf";
 const hasTools =
@@ -463,6 +563,80 @@ Dialogue: 0,0:00:01.00,0:00:01.50,Sign,,0,0,0,,Знак
 				() => {},
 			);
 			expect(again.missing).toEqual([]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	90_000,
+);
+
+(hasTools ? test : test.skip)(
+	"removes fonts no subtitle uses in place, from videos with and without subtitles",
+	async () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-unused-e2e-"));
+		const command = async (args: string[]) => {
+			const result = await run(args, { cwd: root });
+			if (result.code !== 0 && !(args[0] === "mkvmerge" && result.code === 1)) throw new Error(result.stderr || result.stdout);
+		};
+		try {
+			const folder = join(root, "Season 01");
+			mkdirSync(folder);
+			await command(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=10:d=2", "-c:v", "libx264", "-preset", "ultrafast", "plain.mkv"]);
+			writeFileSync(
+				join(root, "e01.ass"),
+				`[Script Info]
+ScriptType: v4.00+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.50,0:00:01.50,Default,,0,0,0,,Hello
+`,
+			);
+			const fonts = ["--attachment-mime-type", "font/ttf", "--attach-file", LIBERATION, "--attachment-mime-type", "font/ttf", "--attach-file", LIBERATION_MONO];
+			await command(["mkvmerge", "-q", "-o", join(folder, "Show - S01E01.mkv"), "plain.mkv", "--language", "0:eng", "e01.ass", ...fonts]);
+			await command(["mkvmerge", "-q", "-o", join(folder, "Show - S01E02.mkv"), "plain.mkv", ...fonts]);
+			const paths = ["Show - S01E01.mkv", "Show - S01E02.mkv"].map((name) => join(folder, name));
+
+			const result = await checkFolderFonts(folder, paths, join(root, "scan"), () => {});
+			expect(result.files.map((f) => [f.fileName, (f.unused ?? []).map((u) => u.family)])).toEqual([
+				["Show - S01E01.mkv", ["Liberation Mono"]],
+				["Show - S01E02.mkv", ["Liberation Sans", "Liberation Mono"]],
+			]);
+			// Two copies of Liberation Mono take more space than one of Liberation Sans.
+			expect(result.unused!.map((u) => [u.family, u.files])).toEqual([
+				["Liberation Mono", 2],
+				["Liberation Sans", 1],
+			]);
+
+			const { plans } = buildFontCheckPlans(result, { maps: [], remove: ["liberation mono"], replaceTarget: true }, [], join(root, "work"));
+			expect(plans).toHaveLength(2);
+			const config = { tempDir: join(root, "tmp") } as AppConfig;
+			mkdirSync(config.tempDir, { recursive: true });
+			for (const [index, plan] of plans.entries()) {
+				const job = {
+					id: `remove${index}`,
+					kind: "repair",
+					filename: "x",
+					inputPath: plan.targetPath,
+					relativePath: "",
+					status: "queued",
+					progress: 0,
+					queueOrder: 1,
+					currentStage: "",
+					steps: [],
+					settings: getDefaultJobSettings(),
+					replaceSource: false,
+					repairPlan: plan,
+				} as Job;
+				await runRepairJob(job, config, (partial) => Object.assign(job, partial));
+				expect(job.error).toBeUndefined();
+				expect(job.status).toBe("done");
+			}
+			for (const path of paths) expect(((await identifyMatroska(path)).attachments ?? []).map((a) => a.file_name)).toEqual(["LiberationSans-Regular.ttf"]);
+			const again = await checkFolderFonts(folder, paths, join(root, "scan2"), () => {});
+			expect(again.unused!.map((u) => [u.family, u.files])).toEqual([["Liberation Sans", 1]]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
