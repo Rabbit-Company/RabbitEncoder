@@ -6394,6 +6394,39 @@ a.btn {
 	grid-column: 3;
 }
 
+#fontcheck-results .fontcheck-language small.fontcheck-problem,
+#fontcheck-results .fontcheck-language small.fontcheck-choice-note {
+	grid-column: 1 / -1;
+	overflow-wrap: anywhere;
+}
+
+#fontcheck-results .fontcheck-language small.fontcheck-problem {
+	color: var(--red);
+}
+
+#fontcheck-results .fontcheck-language small.fontcheck-problem.is-fixed,
+.fontcheck-gap-script.is-fixed {
+	color: var(--green);
+}
+
+.fontcheck-preview-missing {
+	color: var(--red);
+	text-decoration: underline dotted;
+	text-underline-offset: 3px;
+}
+
+#fontcheck-results .fontcheck-language small.fontcheck-choice-note {
+	color: var(--text-2);
+}
+
+#fontcheck-results .fontcheck-language.has-problem small.fontcheck-choice-note {
+	color: var(--amber);
+}
+
+#fontcheck-results .subfiles-font small.fontcheck-family-note.is-ok {
+	color: var(--green);
+}
+
 .fontcheck-preview {
 	display: grid;
 	grid-column: 1 / -1;
@@ -6769,4 +6802,30 @@ a.btn {
 	margin-bottom: 8px;
 	font-size: 0.74rem;
 	color: var(--text-2);
+}
+
+.fontcheck-size-change {
+	color: var(--text-2);
+	font-size: 0.7rem;
+	white-space: nowrap;
+}
+
+#fontcheck-results .fontcheck-suggest {
+	flex-wrap: wrap;
+	align-items: center;
+	margin-bottom: 14px;
+	padding: 10px 12px;
+	border: 1px solid var(--border-subtle);
+	border-radius: var(--radius-sm);
+}
+
+#fontcheck-results .fontcheck-suggest small {
+	flex: 1 1 300px;
+	color: var(--text-2);
+	font-size: 0.7rem;
+	line-height: 1.45;
+}
+
+#fontcheck-results .fontcheck-remove {
+	font-size: 0.72rem;
 }

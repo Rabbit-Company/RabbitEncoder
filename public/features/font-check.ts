@@ -1,4 +1,6 @@
 import type {
+	FontCheckChoice,
+	FontCheckFallback,
 	FontCheckFile,
 	FontCheckFont,
 	FontCheckFontLanguage,
@@ -6,7 +8,6 @@ import type {
 	FontCheckMissing,
 	FontCheckProgress,
 	FontCheckResult,
-	FontCheckUnused,
 	SubtitleFileFontSource,
 } from "../types";
 import {
@@ -54,8 +55,8 @@ const fixes = new Map<string, Fix>();
 const gapFixes = new Map<string, string>();
 /** Unused families to remove, by key. */
 const removals = new Set<string>();
-/** The family each font's text is drawn in instead, by font key. */
-const replacements = new Map<string, string>();
+/** The fix for the lines of one language in one font, by font key and language. */
+const choices = new Map<string, FontCheckChoice>();
 /** Fonts whose list of videos is open, by key. */
 const openEpisodes = new Set<string>();
 /** Preview fonts loaded or loading, by scan and id. */
@@ -173,13 +174,23 @@ function reach(): { files: number; unreachable: number } {
 		}
 		if (file.unused?.some((family) => removals.has(family.key))) fixed = true;
 		for (const font of file.fonts ?? []) {
-			if (font.rabbit) continue;
-			const chosen = [...replacements].filter(([key]) => key.split("\n")[0] === font.key);
-			if (chosen.length && !font.tracks.length) fixed = true;
-			for (const [key, to] of chosen) {
+			const chosen = [...choices].filter(([key]) => key.split("\n")[0] === font.key);
+			// A family no line of the video uses is only removed.
+			if (!font.rabbit && !font.tracks.length && chosen.some(([, choice]) => choice.kind === "replace")) fixed = true;
+			const names = new Set(font.names.map(normalize));
+			for (const [key, choice] of chosen) {
 				const tracks = font.tracks.filter((t) => trackLabel(file, t.id) === key.split("\n")[1]);
-				if (!tracks.length) continue;
-				if (tracks.every((t) => t.fits.some((f) => normalize(f.family) === normalize(to)))) fixed = true;
+				const ids = new Set(tracks.map((t) => t.id));
+				const gaps = (file.gaps ?? []).filter((gap) => names.has(gap.key.split("\n")[0]!) && gap.tracks.some((id) => ids.has(id)));
+				let fits: boolean;
+				if (choice.kind === "replace") {
+					if (!tracks.length || font.rabbit) continue;
+					fits = tracks.every((t) => t.fits.some((f) => normalize(f.family) === normalize(choice.family)));
+				} else {
+					if (!gaps.length) continue;
+					fits = gaps.every((gap) => (choice.kind === "restore" ? !!gap.restorable : gap.fits.some((f) => normalize(f.family) === normalize(choice.family))));
+				}
+				if (fits) fixed = true;
 				else unreachable++;
 			}
 		}
@@ -190,7 +201,21 @@ function reach(): { files: number; unreachable: number } {
 
 const trackLabel = (file: FontCheckFile, id: number) => file.tracks.find((t) => t.id === id)?.language || "und";
 
-const replacementKey = (font: FontCheckFont, language: string) => `${font.key}\n${language}`;
+const choiceKey = (font: FontCheckFont, language: string) => `${font.key}\n${language}`;
+
+/** A choice as the value of its option. */
+const choiceValue = (choice: FontCheckChoice | undefined) => (!choice ? "" : choice.kind === "restore" ? RESTORE : `${choice.kind}|${choice.family}`);
+
+function parseChoice(value: string): FontCheckChoice | undefined {
+	if (value === RESTORE) return { kind: "restore" };
+	const [kind, family] = [value.slice(0, value.indexOf("|")), value.slice(value.indexOf("|") + 1)];
+	return (kind === "replace" || kind === "fallback") && family ? { kind, family } : undefined;
+}
+
+const sameChoice = (a: FontCheckChoice | undefined, b: FontCheckChoice | undefined) => choiceValue(a) === choiceValue(b);
+
+/** Gaps a language row of the fonts list takes care of. */
+const coveredGaps = () => new Set((result?.fonts ?? []).flatMap((font) => font.languages.flatMap((lang) => lang.problem?.gaps ?? [])));
 
 const folderOf = (path: string): string => path.slice(0, path.lastIndexOf("/"));
 
@@ -318,34 +343,10 @@ function gapRow(gap: FontCheckGap): string {
 	</div>`;
 }
 
-function unusedRow(family: FontCheckUnused): string {
-	const total = result?.files.length ?? 0;
-	const chosen = removals.has(family.key);
-	return `<div class="subfiles-font fontcheck-unused${chosen ? " is-chosen" : ""}">
-		<span class="subfiles-font-name">${escapeHtml(family.family)}</span>
-		<span class="subfiles-font-used">${family.files === total ? "every video" : plural(family.files, "video")}</span>
-		<span class="fontcheck-unused-size">${size(family.size)}</span>
-		<span class="subfiles-font-actions">
-			<label class="toggle-label"><input type="checkbox" data-fontcheck-remove="${escapeHtml(family.key)}" ${chosen ? "checked" : ""} ${queueing ? "disabled" : ""} />&nbsp;Remove</label>
-		</span>
-	</div>`;
-}
-
-function unusedHtml(): string {
-	const unused = result?.unused ?? [];
-	if (!unused.length) return "";
-	const all = unused.every((family) => removals.has(family.key));
-	const total = unused.reduce((sum, family) => sum + family.size, 0);
-	return `<h3 class="fontcheck-section">Fonts no subtitle uses</h3>
-		<p class="fontcheck-note">No line of these videos draws text in these fonts, so they only take space. A family stays whole while any of its faces is used. Removing them changes the videos in place without a remux, unless another fix remuxes them anyway. A font another fix points text at stays in that video.</p>
-		<div class="fontcheck-bulk">
-			<button class="btn btn-ghost btn-sm" type="button" data-fontcheck-remove-all ${queueing ? "disabled" : ""}>${all ? "Keep all" : `Remove all (${size(total)})`}</button>
-		</div>
-		<div class="subfiles-font-list">${unused.map(unusedRow).join("")}</div>`;
-}
-
+/** Gaps no row of the fonts list takes care of, as the font was not read with the rest. */
 function gapsHtml(): string {
-	const gaps = result?.gaps ?? [];
+	const covered = coveredGaps();
+	const gaps = (result?.gaps ?? []).filter((gap) => !covered.has(gap.key));
 	if (!gaps.length) return "";
 	return `<h3 class="fontcheck-section">Fonts that lack characters</h3>
 		<p class="subfiles-font-warning">These fonts are attached, but the subtitles draw text in them they have no letters for. Players then pick some other font on their own, or show empty boxes or nothing. TVs, phones and web players often do. Drawing that text in a font that has the letters rewrites the font names of only those lines and remuxes the video. The rest of each line keeps its font, position and look.</p>
@@ -377,9 +378,16 @@ function loadPreviews(): void {
 	}
 }
 
-function previewHtml(label: string, id: string | undefined, text: string): string {
+/** Text drawn in a font. Characters it lacks are marked, as the browser would draw them in another font and hide that. */
+function previewHtml(label: string, id: string | undefined, text: string, missing = ""): string {
 	if (!id) return "";
-	return `<div class="fontcheck-preview"><span class="fontcheck-preview-label">${escapeHtml(label)}</span><span class="fontcheck-preview-text" data-fontcheck-preview="${escapeHtml(id)}" style="font-family: '${previewFamily(id)}', var(--font-body)">${escapeHtml(text)}</span></div>`;
+	const lacks = new Set([...missing]);
+	const body = [...text]
+		.map((ch) =>
+			lacks.has(ch) ? `<span class="fontcheck-preview-missing" title="${escapeHtml(label)} lacks this letter">${escapeHtml(ch)}</span>` : escapeHtml(ch),
+		)
+		.join("");
+	return `<div class="fontcheck-preview"><span class="fontcheck-preview-label">${escapeHtml(label)}</span><span class="fontcheck-preview-text" data-fontcheck-preview="${escapeHtml(id)}" style="font-family: '${previewFamily(id)}', var(--font-body)">${body}</span></div>`;
 }
 
 function episodesHtml(font: FontCheckFont): string {
@@ -395,74 +403,259 @@ function episodesHtml(font: FontCheckFont): string {
 	return `<details class="fontcheck-episodes"${openEpisodes.has(font.key) ? " open" : ""}><summary data-fontcheck-episodes="${escapeHtml(font.key)}">${plural(rows.length, "video")}</summary><ul>${rows.join("")}</ul></details>`;
 }
 
-function replaceSelect(font: FontCheckFont, lang: FontCheckFontLanguage): string {
-	const chosen = replacements.get(replacementKey(font, lang.language)) ?? "";
+function choiceSelect(font: FontCheckFont, lang: FontCheckFontLanguage): string {
+	const chosen = choices.get(choiceKey(font, lang.language));
+	const problem = lang.problem;
 	const total = result?.files.length ?? 0;
-	// Counted over the videos with lines of this language in the font.
-	const using = lang.files;
-	const fitsAll = using === 1 ? "fits the video" : using === total ? "fits every video" : `fits all ${using} videos`;
-	const option = (r: FontCheckFontLanguage["replacements"][number]) =>
-		`<option value="${escapeHtml(r.family)}"${normalize(r.family) === normalize(chosen) ? " selected" : ""}>Use ${escapeHtml(r.family)} (${
-			r.library ? `attached, +${size(r.library.size)}, ` : ""
-		}${r.files === using ? fitsAll : `fits ${r.files} of ${using} videos`})</option>`;
-	const group = (label: string, list: FontCheckFontLanguage["replacements"]) =>
-		list.length ? `<optgroup label="${escapeHtml(label)}">${list.map(option).join("")}</optgroup>` : "";
-	return `<select class="select-input" data-fontcheck-replace="${escapeHtml(replacementKey(font, lang.language))}" ${queueing ? "disabled" : ""}>
-		<option value="">Keep ${escapeHtml(font.family)}</option>
-		${group(
-			"Already in the videos, no extra size",
-			lang.replacements.filter((r) => !r.library),
-		)}
-		${group(
-			"From the font library",
-			lang.replacements.filter((r) => r.library),
-		)}
+	const fitsAll = (using: number) => (using === 1 ? "fits the video" : using === total ? "fits every video" : `fits all ${using} videos`);
+	const fitsLabel = (files: number, using: number) => (files === using ? fitsAll(using) : `fits ${files} of ${using} videos`);
+	const option = (choice: FontCheckChoice, label: string, details: string[]) => {
+		if (sameChoice(choice, problem?.suggestion)) details.push("suggested");
+		return `<option value="${escapeHtml(choiceValue(choice))}"${sameChoice(choice, chosen) ? " selected" : ""}>${escapeHtml(`${label} (${details.join(", ")})`)}</option>`;
+	};
+	const group = (label: string, options: string[]) => (options.length ? `<optgroup label="${escapeHtml(label)}">${options.join("")}</optgroup>` : "");
+	const replace = (library: boolean) =>
+		font.rabbit
+			? []
+			: lang.replacements
+					.filter((r) => !!r.library === library)
+					.map((r) =>
+						option({ kind: "replace", family: r.family }, `Use ${r.family}`, [
+							...(r.library ? [`+${size(r.library.size)}`] : []),
+							fitsLabel(r.files, lang.files),
+						]),
+					);
+	const fallbacks = (problem?.fallbacks ?? []).map((f) =>
+		option({ kind: "fallback", family: f.family }, `Use ${f.family} where a letter is missing`, [
+			...(f.library ? [`+${size(f.library.size)}`] : []),
+			fitsLabel(f.files, problem!.files),
+			...(f.left ? [`leaves ${[...f.left].length} undrawn`] : []),
+		]),
+	);
+	const restore = problem?.restorable
+		? [option({ kind: "restore" }, "Give back the letters Rabbit cut out", [fitsLabel(problem.restorable, problem.files)])]
+		: [];
+	return `<select class="select-input" data-fontcheck-choice="${escapeHtml(choiceKey(font, lang.language))}" ${queueing ? "disabled" : ""}>
+		<option value="">Keep ${escapeHtml(font.family)}${problem ? ", letters stay missing" : ""}</option>
+		${group("The font itself", restore)}
+		${group(problem ? "All these lines, already in the videos" : "Already in the videos, no extra size", replace(false))}
+		${group(problem ? "All these lines, from the font library" : "From the font library", replace(true))}
+		${group("Only the lines with missing letters", fallbacks)}
 	</select>`;
 }
 
-/** The lines of one language in a font, with the font to draw them in instead. */
+/** A line drawn as a fallback draws it: the characters only the old font has stay in it. */
+function fallbackPreviewHtml(font: FontCheckFont, fallback: FontCheckFallback, text: string): string {
+	if (!fallback.preview) return "";
+	const keep = new Set([...(fallback.keep ?? "")]);
+	const inFont = (id: string | undefined, part: string) =>
+		id
+			? `<span data-fontcheck-preview="${escapeHtml(id)}" style="font-family: '${previewFamily(id)}', var(--font-body)">${escapeHtml(part)}</span>`
+			: escapeHtml(part);
+	const parts = [...text].map((ch) => inFont(keep.has(ch) ? font.preview : fallback.preview, ch)).join("");
+	return `<div class="fontcheck-preview"><span class="fontcheck-preview-label">${escapeHtml(fallback.family)}</span><span class="fontcheck-preview-text">${parts}</span></div>`;
+}
+
+/** What a choice does to the lines of a language, in a sentence or two. */
+function choiceNote(font: FontCheckFont, lang: FontCheckFontLanguage, choice: FontCheckChoice | undefined): string {
+	const problem = lang.problem;
+	if (!choice)
+		return problem ? "Players draw the missing letters in some other font on their own, or show boxes or nothing. TVs, phones and web players often do." : "";
+	if (choice.kind === "restore")
+		return "Its full copy has them, so the lines keep their look. The other fonts Rabbit cuts down are cut to the text again as well.";
+	if (choice.kind === "replace") {
+		const r = lang.replacements.find((f) => normalize(f.family) === normalize(choice.family));
+		const fixes = problem ? " and fixes the missing letters" : "";
+		return `${choice.family} has every letter these lines use${fixes}.${r?.library ? ` It is attached to the videos, +${size(r.library.size)} each.` : ""}`;
+	}
+	const f = problem?.fallbacks.find((x) => normalize(x.family) === normalize(choice.family));
+	const notes = [`Only text with a missing letter moves to ${choice.family}. The rest stays in ${font.family}.`];
+	if (f?.keep) notes.push(`${shownChars(f.keep)} stays in ${font.family}, as ${choice.family} lacks it.`);
+	if (f?.left) notes.push(`Tried on the lines, it still leaves ${shownChars(f.left)} without a font that draws it.`);
+	if (f?.library) notes.push(`It is attached to the videos, +${size(f.library.size)} each.`);
+	return notes.join(" ");
+}
+
+/** The lines of one language in a font, what they lack, and the fix chosen for them. */
 function languageRow(font: FontCheckFont, lang: FontCheckFontLanguage): string {
-	const chosen = replacements.get(replacementKey(font, lang.language));
-	const replacement = chosen ? lang.replacements.find((r) => normalize(r.family) === normalize(chosen)) : undefined;
-	const sample = lang.samples.slice(0, 2).join("  /  ") || font.family;
-	const fix = font.rabbit
-		? ""
-		: lang.replacements.length
-			? replaceSelect(font, lang)
-			: '<small class="fontcheck-family-note">No other font has every letter these lines use</small>';
-	return `<div class="fontcheck-language">
-		<span class="fontcheck-language-name">${escapeHtml(lang.language)} subtitles, ${plural(lang.lines, "line")}${lang.files === font.files ? "" : ` in ${plural(lang.files, "video")}`}</span>
+	const choice = choices.get(choiceKey(font, lang.language));
+	const problem = lang.problem;
+	const sample = (problem?.samples.length ? problem.samples : lang.samples).slice(0, 2).join("  /  ") || font.family;
+	const options = !font.rabbit && lang.replacements.length ? 1 : 0;
+	const canFix = options || problem?.fallbacks.length || problem?.restorable;
+	const fix = canFix
+		? choiceSelect(font, lang)
+		: problem
+			? '<small class="fontcheck-family-note">No font in the videos or the font library has these letters. Add one to the library, then check again.</small>'
+			: font.rabbit
+				? ""
+				: '<small class="fontcheck-family-note">No other font has every letter these lines use</small>';
+	const replaced = choice?.kind === "replace" ? lang.replacements.find((r) => normalize(r.family) === normalize(choice.family)) : undefined;
+	const fallback = choice?.kind === "fallback" ? problem?.fallbacks.find((f) => normalize(f.family) === normalize(choice.family)) : undefined;
+	const where = lang.files === font.files ? "" : ` in ${plural(lang.files, "video")}`;
+	const note = choiceNote(font, lang, choice);
+	return `<div class="fontcheck-language${problem && !choice ? " has-problem" : ""}">
+		<span class="fontcheck-language-name">${escapeHtml(lang.language)} subtitles, ${plural(lang.lines, "line")}${where}</span>
 		<span class="fontcheck-fix">${fix}</span>
-		${previewHtml("Now", font.preview, sample)}
-		${replacement ? previewHtml(replacement.family, replacement.preview, sample) : ""}
+		${
+			problem
+				? `<small class="fontcheck-problem${choice ? " is-fixed" : ""}">Lacks ${escapeHtml(shownChars(problem.missing))} in ${plural(problem.lines, "line")}${problem.files === lang.files ? "" : ` of ${plural(problem.files, "video")}`}</small>`
+				: ""
+		}
+		${note ? `<small class="fontcheck-choice-note">${escapeHtml(note)}</small>` : ""}
+		${previewHtml("Now", font.preview, sample, problem?.missing)}
+		${replaced ? previewHtml(replaced.family, replaced.preview, sample) : ""}
+		${fallback ? fallbackPreviewHtml(font, fallback, sample) : ""}
 	</div>`;
 }
 
 function familyRow(font: FontCheckFont): string {
 	const files = result?.files ?? [];
-	const chosen = font.languages.some((lang) => replacements.has(replacementKey(font, lang.language)));
+	const chosen = font.languages.filter((lang) => choices.has(choiceKey(font, lang.language)));
+	const open = font.languages.filter((lang) => lang.problem && !choices.has(choiceKey(font, lang.language)));
 	const where = font.files === files.length ? "every video" : plural(font.files, "video");
+	const removed = !font.rabbit && font.lines > 0 && font.languages.every((lang) => choices.get(choiceKey(font, lang.language))?.kind === "replace");
+	const unused = result?.unused?.find((u) => u.key === font.key);
+	const removing = removals.has(font.key);
+	const removeToggle = unused
+		? `<label class="toggle-label fontcheck-remove"><input type="checkbox" data-fontcheck-remove="${escapeHtml(font.key)}" ${removing ? "checked" : ""} ${queueing ? "disabled" : ""} />&nbsp;${
+				font.lines ? `Remove where no line uses it, ${plural(unused.files, "video")}` : "Remove, no line uses it"
+			} (-${size(unused.size)})</label>`
+		: "";
 	const note = font.rabbit
 		? '<small class="fontcheck-family-note">Made by Rabbit from the font group</small>'
 		: !font.lines
-			? '<small class="fontcheck-family-note">Unused, it can be removed above</small>'
-			: "";
-	return `<div class="subfiles-font fontcheck-family${chosen ? " is-chosen" : ""}">
-		<span class="subfiles-font-name" title="${escapeHtml(font.family)}">${escapeHtml(font.family)}</span>
+			? removeToggle
+			: removed
+				? `<small class="fontcheck-family-note is-ok">No line uses it after the fix, so it is removed, -${size(font.size)}</small>`
+				: "";
+	const badge = font.languages.some((lang) => lang.problem)
+		? ` <span class="fontcheck-gap-script${open.length ? "" : " is-fixed"}">${open.length ? "lacks letters" : "fixed"}</span>`
+		: "";
+	return `<div class="subfiles-font fontcheck-family${open.length ? " is-missing" : chosen.length || removing ? " is-chosen" : ""}">
+		<span class="subfiles-font-name" title="${escapeHtml(font.family)}">${escapeHtml(font.family)}${badge}</span>
 		<span class="fontcheck-unused-size" title="${escapeHtml(`${size(font.size)} in ${where}`)}">${size(font.size)}</span>
 		<span class="fontcheck-fix">${note}</span>
 		<span class="subfiles-font-used fontcheck-family-where">${escapeHtml(where)}</span>
 		${font.languages.map((lang) => languageRow(font, lang)).join("")}
+		${font.lines && unused && !font.rabbit ? `<div class="fontcheck-language"><span class="fontcheck-language-name">No subtitle line uses it in ${plural(unused.files, "video")}</span><span class="fontcheck-fix">${removeToggle}</span></div>` : ""}
 		${font.lines ? "" : previewHtml("Now", font.preview, font.family)}
 		${episodesHtml(font)}
 	</div>`;
 }
 
+/** The fix to suggest for a missing font: the font itself from the library, or else the carried font most like it. */
+function missingSuggestion(font: FontCheckMissing): Fix | undefined {
+	const match = libraryMatch(font.key);
+	if (match) return { kind: "library", family: match.family };
+	return font.closest ? { kind: "map", to: font.closest } : undefined;
+}
+
+/**
+ * Every problem the check found with a suggested fix that is not chosen yet:
+ * missing fonts, letters a font lacks and fonts no line uses. Problems with
+ * no fix to suggest are counted apart.
+ */
+function suggestions(): { pending: number; none: number } {
+	let pending = 0;
+	let none = 0;
+	for (const font of result?.missing ?? []) {
+		if (fixes.has(font.key)) continue;
+		if (missingSuggestion(font)) pending++;
+		else none++;
+	}
+	for (const font of result?.fonts ?? [])
+		for (const lang of font.languages) {
+			const problem = lang.problem;
+			if (!problem) continue;
+			if (!problem.suggestion) none++;
+			else if (!sameChoice(problem.suggestion, choices.get(choiceKey(font, lang.language)))) pending++;
+		}
+	for (const family of result?.unused ?? []) if (!removals.has(family.key)) pending++;
+	return { pending, none };
+}
+
+function applySuggestions(): void {
+	if (!result) return;
+	for (const font of result.missing) {
+		const fix = missingSuggestion(font);
+		if (fix && !fixes.has(font.key)) fixes.set(font.key, fix);
+	}
+	for (const font of result.fonts ?? [])
+		for (const lang of font.languages) if (lang.problem?.suggestion) choices.set(choiceKey(font, lang.language), lang.problem.suggestion);
+	for (const family of result.unused ?? []) removals.add(family.key);
+}
+
+/** One button for every suggested fix, above all the sections. */
+function suggestHtml(): string {
+	const { pending, none } = suggestions();
+	if (!pending && !none) return "";
+	return `<div class="fontcheck-bulk fontcheck-suggest">
+		<button class="btn ${pending ? "btn-primary" : "btn-ghost"} btn-sm" type="button" data-fontcheck-suggest ${queueing || !pending ? "disabled" : ""}>${
+			pending ? `Use the suggested fix for ${plural(pending, "problem")}` : "Every suggested fix is chosen"
+		}</button>
+		<small>${
+			pending
+				? "Missing fonts get the font itself from the library, or the font the videos carry most like it. Fonts that lack letters get the fix marked suggested. Fonts no line uses are removed. Nothing changes until you press Fix."
+				: "Check the choices below, then press Fix."
+		}${none ? ` ${plural(none, "problem")} ${none === 1 ? "has" : "have"} no font to fix ${none === 1 ? "it" : "them"} with. Add one to the font library, then check again.` : ""}</small>
+	</div>`;
+}
+
+/** Bytes the chosen fixes add to the videos and free in them, all videos together. */
+function sizeChange(): { added: number; freed: number } {
+	let added = 0;
+	let freed = 0;
+	if (!result) return { added, freed };
+	const librarySize = new Map<string, number>(library.map((family) => [normalize(family.family), family.size]));
+	for (const font of result.fonts ?? []) {
+		for (const lang of font.languages) {
+			for (const r of lang.replacements) if (r.library) librarySize.set(normalize(r.family), r.library.size);
+			for (const f of lang.problem?.fallbacks ?? []) if (f.library) librarySize.set(normalize(f.family), f.library.size);
+		}
+	}
+	for (const file of result.files) {
+		if (file.error) continue;
+		const carried = new Set(file.families.map(normalize));
+		const brought = new Set<string>();
+		const bring = (family: string) => {
+			const key = normalize(family);
+			if (!carried.has(key) && librarySize.has(key)) brought.add(key);
+		};
+		for (const key of file.missing) {
+			const fix = fixes.get(key);
+			if (fix?.kind === "library") bring(fix.family);
+			else if (fix?.kind === "map") bring(fix.to);
+		}
+		const gone = new Set<string>();
+		for (const font of file.fonts ?? []) {
+			const moved = new Set<number>();
+			for (const [key, choice] of choices) {
+				if (key.split("\n")[0] !== font.key || choice.kind === "restore") continue;
+				const tracks = font.tracks.filter((t) => trackLabel(file, t.id) === key.split("\n")[1]);
+				if (!tracks.length) continue;
+				if (choice.kind === "replace" && !font.rabbit && tracks.every((t) => t.fits.some((f) => normalize(f.family) === normalize(choice.family)))) {
+					bring(choice.family);
+					for (const t of tracks) moved.add(t.id);
+				} else if (choice.kind === "fallback") bring(choice.family);
+			}
+			const replaced = [...choices].some(([key, choice]) => key.split("\n")[0] === font.key && choice.kind === "replace");
+			if (!font.rabbit && replaced && font.tracks.every((t) => moved.has(t.id))) gone.add(font.key);
+		}
+		for (const family of file.unused ?? []) if (removals.has(family.key)) gone.add(family.key);
+		for (const font of file.fonts ?? []) if (gone.has(font.key)) freed += font.size;
+		for (const key of brought) added += librarySize.get(key)!;
+	}
+	return { added, freed };
+}
+
 function familiesHtml(): string {
 	const fonts = result?.fonts ?? [];
 	if (!fonts.length) return "";
+	const problems = fonts.filter((font) => font.languages.some((lang) => lang.problem)).length;
 	return `<h3 class="fontcheck-section">Fonts in the videos</h3>
-		<p class="fontcheck-note">Every font attached to the videos, the largest first, with the subtitles that draw text in it. Each preview is text the subtitles draw in that font. Each language that draws text in a font can be moved to another font that has every letter its lines use, so a font two languages share can be swapped in one of them alone. A font no language draws in anymore is removed from the videos. Both remux them.</p>
+		<p class="fontcheck-note">Every font attached to the videos, the ones that lack letters their subtitles draw first, then the largest. Each language that draws text in a font has its own fix, so a font two languages share can be swapped in one of them alone. Every font offered has the letters the lines need, and the previews show the lines as they would look. A font no line draws in anymore is removed from the videos. These fixes remux them. A font no line uses can be removed on its own, which needs no remux.</p>
+		${problems ? `<p class="subfiles-font-warning">${plural(problems, "font")} lack${problems === 1 ? "s" : ""} letters the subtitles draw in ${problems === 1 ? "it" : "them"}. Players then draw those letters in some other font, or show boxes or nothing.</p>` : ""}
 		<div class="subfiles-font-list">${fonts.map(familyRow).join("")}</div>`;
 }
 
@@ -496,7 +689,7 @@ function renderResults(): void {
 	const { unreachable } = reach();
 	const bulkTargets = mapTargets("");
 	const anyTarget = bulkTargets.carried.length + bulkTargets.library.length + bulkTargets.uploaded.length > 0;
-	container.innerHTML = `${
+	container.innerHTML = `${suggestHtml()}${
 		result.missing.length
 			? `<p class="subfiles-font-warning">Players draw text whose font the video does not carry in another font, so signs, songs and styled lines lose their look. Upload the font, attach it from the font library, or point the subtitles at another font. A font the videos already carry adds no size. A library or uploaded font is attached to every video that lacks it. An uploaded font with another name is renamed to the missing one. Pointing at another font rewrites the font names in the subtitles and remuxes the video. A font attached alone needs no remux.</p>
 			<div class="fontcheck-bulk">
@@ -514,7 +707,6 @@ function renderResults(): void {
 				: '<div class="repair-audit-match">Every font the subtitles use is attached to its video and has every character they draw in it.</div>'
 	}
 	${gapsHtml()}
-	${unusedHtml()}
 	${familiesHtml()}
 	${unreachable ? `<div class="repair-pair-warning">${plural(unreachable, "video")} lack${unreachable === 1 ? "s" : ""} the font chosen for a fix, so ${unreachable === 1 ? "it stays" : "they stay"} as ${unreachable === 1 ? "it is" : "they are"} for that font.</div>` : ""}
 	${unreadable.length ? `<details class="fontcheck-unreadable"><summary>${plural(unreadable.length, "video")} could not be read</summary><ul>${unreadable.map((file) => `<li><strong>${escapeHtml(file.fileName)}</strong> ${escapeHtml(file.error)}</li>`).join("")}</ul></details>` : ""}`;
@@ -527,6 +719,11 @@ function renderQueueButton(): void {
 	const button = buttonById("fontcheck-queue-btn");
 	button.textContent = queueing ? "Queueing..." : files ? `Fix ${plural(files, "video")}` : "Fix fonts";
 	button.disabled = queueing || !files;
+	const { added, freed } = sizeChange();
+	const parts = [...(added ? [`+${size(added)} fonts attached`] : []), ...(freed ? [`-${size(freed)} fonts removed`] : [])];
+	const change = byId("fontcheck-size-change");
+	change.textContent = files && parts.length ? `${parts.join(", ")}, all videos together` : "";
+	change.title = "Fonts the fixes attach to the videos and remove from them";
 }
 
 function render(): void {
@@ -555,18 +752,29 @@ async function poll(): Promise<void> {
 }
 
 /**
- * A new result, with every gap set to its best fix that adds no font: the
- * characters Rabbit cut out given back, or else a font every video carries
- * that leaves nothing undrawn on the lines. A library font adds size to every
- * video, and a font that leaves characters undrawn trades one problem for
- * another, so those are left for a person to choose.
+ * A new result, with every problem set to its suggested fix when that adds no
+ * font: the characters Rabbit cut out given back, or a font every video
+ * carries. A library font adds size to every video, so it is left for a
+ * person to choose, with the button that takes every suggestion.
  */
 function adoptResult(next: FontCheckResult): void {
 	const first = !result;
 	result = next;
 	if (!first) return;
 	gapFixes.clear();
-	for (const gap of next.gaps ?? []) {
+	choices.clear();
+	for (const font of next.fonts ?? [])
+		for (const lang of font.languages) {
+			const suggestion = lang.problem?.suggestion;
+			if (!suggestion) continue;
+			const fromLibrary =
+				suggestion.kind === "replace"
+					? lang.replacements.find((r) => r.family === suggestion.family)?.library
+					: suggestion.kind === "fallback" && lang.problem!.fallbacks.find((f) => f.family === suggestion.family)?.library;
+			if (!fromLibrary) choices.set(choiceKey(font, lang.language), suggestion);
+		}
+	const covered = coveredGaps();
+	for (const gap of (next.gaps ?? []).filter((g) => !covered.has(g.key))) {
 		const carried = gap.fallbacks.find((f) => !f.library && !f.left && f.files === gap.files);
 		if (gap.restorable === gap.files) gapFixes.set(gap.key, RESTORE);
 		else if (carried) gapFixes.set(gap.key, carried.family);
@@ -583,7 +791,7 @@ function reset(): void {
 	fixes.clear();
 	gapFixes.clear();
 	removals.clear();
-	replacements.clear();
+	choices.clear();
 	openEpisodes.clear();
 }
 
@@ -685,9 +893,10 @@ export function handleFontCheckChange(event: Event): void {
 		if (target.checked) removals.add(target.dataset.fontcheckRemove);
 		else removals.delete(target.dataset.fontcheckRemove);
 		renderResults();
-	} else if (target instanceof HTMLSelectElement && target.dataset.fontcheckReplace !== undefined) {
-		if (target.value) replacements.set(target.dataset.fontcheckReplace, target.value);
-		else replacements.delete(target.dataset.fontcheckReplace);
+	} else if (target instanceof HTMLSelectElement && target.dataset.fontcheckChoice !== undefined) {
+		const choice = parseChoice(target.value);
+		if (choice) choices.set(target.dataset.fontcheckChoice, choice);
+		else choices.delete(target.dataset.fontcheckChoice);
 		renderResults();
 	} else if (target instanceof HTMLSelectElement && target.dataset.fontcheckGap !== undefined) {
 		if (target.value) gapFixes.set(target.dataset.fontcheckGap, target.value);
@@ -716,12 +925,9 @@ export function handleFontCheckClick(event: MouseEvent): void {
 		else openEpisodes.add(key);
 		return;
 	}
-	const removeAll = event.target instanceof Element ? event.target.closest("[data-fontcheck-remove-all]") : null;
-	if (removeAll && !queueing && result) {
-		const unused = result.unused ?? [];
-		const all = unused.every((family) => removals.has(family.key));
-		removals.clear();
-		if (!all) for (const family of unused) removals.add(family.key);
+	const suggest = event.target instanceof Element ? event.target.closest("[data-fontcheck-suggest]") : null;
+	if (suggest && !queueing && result) {
+		applySuggestions();
 		renderResults();
 		return;
 	}
@@ -740,14 +946,30 @@ export function handleFontCheckClick(event: MouseEvent): void {
 export async function queueFontCheckFixes(): Promise<void> {
 	if (!result || !scanId || queueing) return;
 	const chosen = [...fixes.entries()];
+	const covered = coveredGaps();
+	const languageChoices = (result.fonts ?? []).flatMap((font) =>
+		font.languages.flatMap((lang) => {
+			const choice = choices.get(choiceKey(font, lang.language));
+			return choice ? [{ font, lang, choice }] : [];
+		}),
+	);
 	const request = {
 		scanId,
 		uploads: chosen.filter(([, fix]) => fix.kind === "upload").map(([key]) => ({ key, path: uploads.get(key)!.path })),
 		maps: chosen.flatMap(([key, fix]) => (fix.kind === "map" ? [{ key, to: fix.to }] : [])),
 		library: chosen.flatMap(([key, fix]) => (fix.kind === "library" ? [{ key, family: fix.family }] : [])),
-		fallbacks: [...gapFixes].map(([key, to]) => ({ key, to })),
+		fallbacks: [
+			...[...gapFixes].filter(([key]) => !covered.has(key)).map(([key, to]) => ({ key, to })),
+			...languageChoices.flatMap(({ lang, choice }) =>
+				choice.kind === "replace"
+					? []
+					: (lang.problem?.gaps ?? []).map((key) => ({ key, language: lang.language, to: choice.kind === "restore" ? RESTORE : choice.family })),
+			),
+		],
 		remove: [...removals],
-		replace: [...replacements].map(([key, to]) => ({ key: key.split("\n")[0]!, language: key.split("\n")[1]!, to })),
+		replace: languageChoices.flatMap(({ font, lang, choice }) =>
+			choice.kind === "replace" ? [{ key: font.key, language: lang.language, to: choice.family }] : [],
+		),
 		replaceTarget: (byId("fontcheck-save-mode") as HTMLSelectElement).value === "existing",
 	};
 	// An upload a mapping points at travels with it.
@@ -770,7 +992,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		uploads.clear();
 		gapFixes.clear();
 		removals.clear();
-		replacements.clear();
+		choices.clear();
 		void update().catch(() => {});
 	} catch (error) {
 		setError(errorMessage(error));

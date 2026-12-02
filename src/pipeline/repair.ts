@@ -997,7 +997,10 @@ function sanitizeFontFix(raw: unknown): RepairFontFix | null {
 		const keep = typeof fallback?.keep === "string" ? fallback.keep : "";
 		if (!from || !to || /[,\\{}]/.test(from + to) || !chars || [...chars].length > 20_000 || [...keep].length > 20_000)
 			throw new Error("Invalid font fallback");
-		return { from, to, chars, keep };
+		if (fallback.tracks === undefined) return { from, to, chars, keep };
+		if (!Array.isArray(fallback.tracks) || fallback.tracks.length > 100 || !fallback.tracks.every((id) => Number.isInteger(id) && id >= 0))
+			throw new Error("Invalid font fallback");
+		return { from, to, chars, keep, tracks: [...fallback.tracks] };
 	});
 	const attachments = fix.attachments.map((font) => {
 		const file = checkedText(font?.file, 4096);
@@ -1020,7 +1023,9 @@ function sanitizeFontFix(raw: unknown): RepairFontFix | null {
 export function applyFontFix(text: string, fix: RepairFontFix | undefined, trackId: number): string {
 	const renames = fontFixRenames(fix, trackId);
 	const renamed = renames.length ? renameAssFonts(text, renames) : text;
-	const fallbacks = (fix?.fallbacks ?? []).map((f) => ({ from: f.from, to: f.to, chars: codepointSet(f.chars), keep: codepointSet(f.keep) }));
+	const fallbacks = (fix?.fallbacks ?? [])
+		.filter((f) => !f.tracks || f.tracks.includes(trackId))
+		.map((f) => ({ from: f.from, to: f.to, chars: codepointSet(f.chars), keep: codepointSet(f.keep) }));
 	return applyFontFallbacks(renamed, fallbacks);
 }
 

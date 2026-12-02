@@ -983,7 +983,7 @@ export interface RepairFontFix {
 	/** Fonts to point the target's ASS tracks at instead, such as a missing "Calligrapher" at the attached "Noto Sans". */
 	maps: { from: string; to: string; tracks?: number[] }[];
 	/** Text in `from` holding any of `chars` to draw in `to`, all but `keep`, which `from` has and `to` lacks. */
-	fallbacks?: { from: string; to: string; chars: string; keep: string }[];
+	fallbacks?: { from: string; to: string; chars: string; keep: string; tracks?: number[] }[];
 	/** Attachments of the target to remove, by mkvmerge ID, with the file name they had when chosen. */
 	remove?: { id: number; fileName: string }[];
 	/** Fonts to attach, already named as the subtitles want them. */
@@ -1674,9 +1674,31 @@ export interface FontCheckFontLanguage {
 	files: number;
 	lines: number;
 	samples: string[];
-	/** Families to draw these lines in instead, with the videos each fits, the one fitting most first. */
+	/** Families to draw these lines in instead, each with every character they draw, with the videos each fits, the one fitting most first. */
 	replacements: { family: string; files: number; library?: { size: number }; preview?: string }[];
+	/** Characters these lines draw that the font lacks. */
+	problem?: FontCheckProblem;
 }
+
+/** Characters the lines of one language draw in a font that lacks them, and the ways to draw them. */
+export interface FontCheckProblem {
+	missing: string;
+	lines: number;
+	files: number;
+	/** Lines with the missing characters. */
+	samples: string[];
+	/** The gaps behind it, by key. */
+	gaps: string[];
+	/** Videos where Rabbit gives the font the characters it cut out back. */
+	restorable?: number;
+	/** Families to draw only the text with missing characters in, the rest staying in the font. */
+	fallbacks: FontCheckFallback[];
+	/** The fix to pick when nobody chooses. */
+	suggestion?: FontCheckChoice;
+}
+
+/** A fix for the lines of one language in one font. */
+export type FontCheckChoice = { kind: "restore" } | { kind: "replace"; family: string } | { kind: "fallback"; family: string };
 
 /** A font family some videos carry that none of their subtitle lines draw text in. */
 export interface FontCheckUnused {
@@ -1695,6 +1717,8 @@ export interface FontCheckFileGap {
 	/** Subtitle tracks with the text. */
 	tracks: number[];
 	lines: number;
+	/** Lines with the text in each track of `tracks`, in the same order. */
+	trackLines?: number[];
 	/** Characters the font lacks. */
 	missing: string;
 	/** Characters of that text the font does draw, which a fallback without them leaves in it. */
@@ -1740,6 +1764,8 @@ export interface FontCheckFallback {
 	left?: string;
 	/** From the font library, attached whole to videos that lack it. */
 	library?: { size: number };
+	/** Id of a copy to preview it with. */
+	preview?: string;
 }
 
 /** A font the subtitles of a folder use that some of its videos do not carry. */
@@ -1782,8 +1808,8 @@ export interface FontCheckJobRequest {
 	maps: { key: string; to: string }[];
 	/** Missing fonts to attach a library font for that already has their name, by key. */
 	library?: { key: string; family: string }[];
-	/** Text a carried font cannot draw, to draw in another font, or "__restore__" to give the font its characters back, by gap key. */
-	fallbacks?: { key: string; to: string }[];
+	/** Text a carried font cannot draw, to draw in another font, or "__restore__" to give the font its characters back, by gap key. With a language, only its tracks. */
+	fallbacks?: { key: string; to: string; language?: string }[];
 	/** Families no subtitle line uses to remove, by key. */
 	remove?: string[];
 	/** Lines of one language to draw in another family instead, by font key. A family left with no lines is removed. */

@@ -161,8 +161,11 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 				const to = typeof entry?.to === "string" ? entry.to.trim() : "";
 				const known = to === RESTORE ? !!gap?.restorable : !!gap?.fallbacks.some((f) => normalizeFontName(f.family) === normalizeFontName(to));
 				if (!gap || !known) throw new Error("Invalid font fallback");
-				return { key: gap.key, to };
+				if (entry.language === undefined) return { key: gap.key, to };
+				if (typeof entry.language !== "string" || !gap.languages.includes(entry.language)) throw new Error("Invalid font fallback");
+				return { key: gap.key, to, language: entry.language };
 			});
+			if (new Set(fallbacks.map((f) => `${f.key}\n${f.language ?? ""}`)).size < fallbacks.length) throw new Error("Invalid font fallback");
 			if (raw.remove !== undefined && (!Array.isArray(raw.remove) || raw.remove.length > 300)) throw new Error("Invalid fonts to remove");
 			const unusedKeys = new Set((result.unused ?? []).map((u) => u.key));
 			const remove = (raw.remove ?? []).map((key) => {

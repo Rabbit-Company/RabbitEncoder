@@ -10,7 +10,9 @@ import type {
 	FontCheckFileFont,
 	FontCheckFileUnused,
 	FontCheckFont,
+	FontCheckChoice,
 	FontCheckFontLanguage,
+	FontCheckProblem,
 	FontCheckGap,
 	FontCheckJobRequest,
 	FontCheckMissing,
@@ -245,8 +247,10 @@ export function fileGaps(
 		for (const gap of gaps) {
 			const key = `${gap.font}\n${gap.script}`;
 			let entry = merged.get(key);
-			if (!entry) merged.set(key, (entry = { key, tracks: [], lines: 0, missing: "", has: "", fits: [], needed: new Set(), missingSet: new Set() }));
+			if (!entry)
+				merged.set(key, (entry = { key, tracks: [], lines: 0, trackLines: [], missing: "", has: "", fits: [], needed: new Set(), missingSet: new Set() }));
 			entry.tracks.push(trackId);
+			entry.trackLines!.push(gap.lines.size);
 			entry.lines += gap.lines.size;
 			for (const cp of gap.missing) entry.missingSet.add(cp);
 			for (const cp of gap.needed) entry.needed.add(cp);
@@ -273,8 +277,11 @@ export function fileGaps(
 		gap.has = chars(has);
 		// Each face of the name has to get them back, as the one libass picks depends on bold and italic.
 		if (named.length && named.every((face) => [...missingSet].every((cp) => face.full.has(cp)))) gap.restorable = true;
+		// A library face made for another script has these letters too, but it is no font to read them in.
+		const keys = scriptKeys(missingSet);
 		for (const candidate of candidates) {
 			if (candidate.faces.some((face) => face.names.includes(font))) continue;
+			if (candidate.library && !candidate.library.keys.some((key) => keys.has(key.toLowerCase()))) continue;
 			const full = new Set(candidate.faces.flatMap((face) => [...face.full]));
 			if (![...missingSet].every((cp) => full.has(cp))) continue;
 			const keep = new Set(has.filter((cp) => !full.has(cp)));
@@ -617,28 +624,81 @@ export function summarizeFontCheck(
 		missing: [...missing.values()].sort((a, b) => b.files - a.files || a.name.localeCompare(b.name)),
 		...(files.some((file) => file.gaps?.length) ? { gaps: summarizeGaps(files, details, library) } : {}),
 		...(files.some((file) => file.unused?.length) ? { unused: summarizeUnused(files) } : {}),
-		...(files.some((file) => file.fonts?.length) ? { fonts: summarizeFonts(files, fontDetails, library, previews) } : {}),
+		...(files.some((file) => file.fonts?.length) ? { fonts: summarizeFonts(files, fontDetails, library, previews, details) } : {}),
 		families: carried,
 	};
 }
 
 /**
- * Every family across the folder, the one taking the most space first, with
- * the lines drawn in it by language and, for each language, the families
- * that could draw them instead. A family fits a video when it draws all of
- * that language's text there. The ones fitting the most videos come first,
- * the ones the videos carry before library ones, then the smallest.
+ * Every family across the folder, the ones that lack characters their lines
+ * draw first, then the one taking the most space, with the lines drawn in it
+ * by language and, for each language, the families that could draw them
+ * instead. A family fits a video when it draws all of that language's text
+ * there. The ones fitting the most videos come first, the ones the videos
+ * carry before library ones, then the smallest. Characters a language's lines
+ * draw that the font lacks come with the ways to draw just those, and the fix
+ * to suggest.
  */
 function summarizeFonts(
 	files: FontCheckFile[],
 	details: Map<string, FontDetail>,
 	library: readonly CandidateFamily[],
 	previews?: FontPreviews,
+	gapDetails: Map<string, GapDetail> = new Map(),
 ): FontCheckFont[] {
 	const sizeOf = new Map(library.map((family) => [normalizeFontName(family.family), family.library?.size ?? 0]));
 	const fonts = new Map<string, FontCheckFont>();
 	const sameFit = (a: { family: string; library?: unknown }, b: { family: string; library?: unknown }) =>
 		normalizeFontName(a.family) === normalizeFontName(b.family) && !!a.library === !!b.library;
+	const previewOf = (fit: { family: string; library?: unknown }) =>
+		fit.library ? previews && libraryPreview(previews, fit.family) : details.get(normalizeFontName(fit.family))?.preview;
+	const missingOf = new Map<FontCheckProblem, Set<number>>();
+	const fallbacksOf = new Map<FontCheckFallback, { keep: Set<number>; left: Set<number> }>();
+	/** The gaps of a font in one video that reach the tracks of a language, as that language's problem. */
+	const addProblem = (lang: FontCheckFontLanguage, file: FontCheckFile, font: FontCheckFileFont, ids: Set<number>) => {
+		const names = new Set(font.names.map(normalizeFontName));
+		const hits = (file.gaps ?? [])
+			.filter((gap) => names.has(gap.key.split("\n")[0]!))
+			.map((gap) => ({ gap, at: gap.tracks.flatMap((id, i) => (ids.has(id) ? [i] : [])) }))
+			.filter((hit) => hit.at.length);
+		if (!hits.length) return;
+		const problem = (lang.problem ??= { missing: "", lines: 0, files: 0, samples: [], gaps: [], fallbacks: [] });
+		const missing = missingOf.get(problem) ?? new Set<number>();
+		missingOf.set(problem, missing);
+		problem.files++;
+		for (const { gap, at } of hits) {
+			problem.lines += gap.trackLines ? at.reduce((sum, i) => sum + gap.trackLines![i]!, 0) : gap.lines;
+			for (const cp of codepoints(gap.missing)) missing.add(cp);
+			if (!problem.gaps.includes(gap.key)) problem.gaps.push(gap.key);
+			for (const sample of gapDetails.get(gap.key)?.samples ?? [])
+				if (problem.samples.length < MAX_FONT_SAMPLES && !problem.samples.includes(sample)) problem.samples.push(sample);
+		}
+		if (hits.every((hit) => hit.gap.restorable)) problem.restorable = (problem.restorable ?? 0) + 1;
+		// A family takes the text with missing characters of the video only when it fits every gap there.
+		for (const fit of hits[0]!.gap.fits) {
+			const all = hits.map((hit) => hit.gap.fits.find((f) => sameFit(f, fit)));
+			if (all.some((f) => !f)) continue;
+			let fallback = problem.fallbacks.find((l) => sameFit(l, fit));
+			if (!fallback) {
+				const preview = previewOf(fit);
+				problem.fallbacks.push(
+					(fallback = {
+						family: fit.family,
+						files: 0,
+						...(fit.library ? { library: { size: sizeOf.get(normalizeFontName(fit.family)) ?? 0 } } : {}),
+						...(preview ? { preview } : {}),
+					}),
+				);
+			}
+			fallback.files++;
+			const sets = fallbacksOf.get(fallback) ?? { keep: new Set<number>(), left: new Set<number>() };
+			fallbacksOf.set(fallback, sets);
+			for (const f of all) {
+				for (const cp of codepoints(f!.keep)) sets.keep.add(cp);
+				for (const cp of codepoints(f!.left ?? "")) sets.left.add(cp);
+			}
+		}
+	};
 	for (const file of files) {
 		for (const font of file.fonts ?? []) {
 			let entry = fonts.get(font.key);
@@ -670,6 +730,7 @@ function summarizeFonts(
 				let lang = entry.languages.find((l) => l.language === language);
 				if (!lang) entry.languages.push((lang = { language, files: 0, lines: 0, samples: [], replacements: [] }));
 				lang.files++;
+				addProblem(lang, file, font, new Set(tracks.map((track) => track.id)));
 				for (const track of tracks) {
 					lang.lines += track.lines;
 					entry.lines += track.lines;
@@ -679,7 +740,7 @@ function summarizeFonts(
 				for (const fit of tracks[0]!.fits.filter((fit) => tracks.every((track) => track.fits.some((f) => sameFit(f, fit))))) {
 					let replacement = lang.replacements.find((r) => sameFit(r, fit));
 					if (!replacement) {
-						const preview = fit.library ? previews && libraryPreview(previews, fit.family) : details.get(normalizeFontName(fit.family))?.preview;
+						const preview = previewOf(fit);
 						lang.replacements.push(
 							(replacement = {
 								family: fit.family,
@@ -694,23 +755,63 @@ function summarizeFonts(
 			}
 		}
 	}
+	const byFit = (a: { family: string; files: number; library?: { size: number } }, b: typeof a) =>
+		b.files - a.files || Number(!!a.library) - Number(!!b.library) || (a.library?.size ?? 0) - (b.library?.size ?? 0) || a.family.localeCompare(b.family);
+	const hasProblem = (font: FontCheckFont) => font.languages.some((lang) => lang.problem);
 	return [...fonts.values()]
-		.map((font) => ({
-			...font,
-			languages: font.languages
-				.map((lang) => ({
-					...lang,
-					replacements: lang.replacements.sort(
-						(a, b) =>
-							b.files - a.files ||
-							Number(!!a.library) - Number(!!b.library) ||
-							(a.library?.size ?? 0) - (b.library?.size ?? 0) ||
-							a.family.localeCompare(b.family),
-					),
-				}))
-				.sort((a, b) => b.lines - a.lines || a.language.localeCompare(b.language)),
-		}))
-		.sort((a, b) => b.size - a.size || a.family.localeCompare(b.family));
+		.map((font) => {
+			for (const lang of font.languages) {
+				lang.replacements.sort(byFit);
+				const problem = lang.problem;
+				if (!problem) continue;
+				problem.missing = chars(missingOf.get(problem)!);
+				for (const fallback of problem.fallbacks) {
+					const { keep, left } = fallbacksOf.get(fallback)!;
+					if (keep.size) fallback.keep = chars(keep);
+					if (left.size) fallback.left = chars(left);
+				}
+				// Ones that leave nothing undrawn first.
+				problem.fallbacks.sort((a, b) => Number(!!a.left) - Number(!!b.left) || byFit(a, b));
+				const suggestion = suggestFix(font, lang, problem);
+				if (suggestion) problem.suggestion = suggestion;
+			}
+			font.languages.sort((a, b) => Number(!a.problem) - Number(!b.problem) || b.lines - a.lines || a.language.localeCompare(b.language));
+			return font;
+		})
+		.sort((a, b) => Number(hasProblem(b)) - Number(hasProblem(a)) || b.size - a.size || a.family.localeCompare(b.family));
+}
+
+/**
+ * The fix to suggest for characters a language's lines draw in a font that
+ * lacks them. The font's own characters Rabbit cut out come first, as nothing
+ * looks different. Lacking fallback, all the language's lines in the font go
+ * to another font, so they look alike. Lacking only symbols or punctuation,
+ * just the text with them goes. A font the videos carry adds no size, so it
+ * comes before a library one. Of those, the one most like the font by name,
+ * then the one fitting the most videos.
+ */
+function suggestFix(font: FontCheckFont, lang: FontCheckFontLanguage, problem: FontCheckProblem): FontCheckChoice | undefined {
+	if (problem.restorable === problem.files) return { kind: "restore" };
+	const pick = (list: { family: string; files: number; library?: unknown }[], library: boolean, files: number) =>
+		closestFamily(
+			font.family,
+			list.filter((f) => !!f.library === library && f.files === files),
+		);
+	const replace = (library: boolean): FontCheckChoice | undefined => {
+		const family = font.rabbit ? undefined : pick(lang.replacements, library, lang.files);
+		return family ? { kind: "replace", family } : undefined;
+	};
+	const fallback = (library: boolean): FontCheckChoice | undefined => {
+		const family = pick(
+			problem.fallbacks.filter((f) => !f.left),
+			library,
+			problem.files,
+		);
+		return family ? { kind: "fallback", family } : undefined;
+	};
+	return [...problem.missing].some((ch) => /\p{L}/u.test(ch))
+		? (replace(false) ?? fallback(false) ?? replace(true) ?? fallback(true))
+		: (fallback(false) ?? replace(false) ?? fallback(true) ?? replace(true));
 }
 
 /** Each unused family across the folder, the one taking the most space first. */
@@ -760,8 +861,8 @@ function summarizeGaps(files: FontCheckFile[], details: Map<string, GapDetail>, 
 			if (gap.restorable) entry.restorable = (entry.restorable ?? 0) + 1;
 			for (const cp of codepoints(gap.missing)) entry.missingSet.add(cp);
 			for (const id of gap.tracks) {
-				const language = file.tracks.find((t) => t.id === id)?.language;
-				if (language && !entry.languages.includes(language)) entry.languages.push(language);
+				const language = file.tracks.find((t) => t.id === id)?.language || "und";
+				if (!entry.languages.includes(language)) entry.languages.push(language);
 			}
 			for (const fit of gap.fits) {
 				let fallback = entry.fallbacks.find((f) => normalizeFontName(f.family) === normalizeFontName(fit.family) && !!f.library === !!fit.library);
@@ -879,7 +980,9 @@ export function closestFamily(name: string, families: { family: string; files: n
 	const score = (family: string) => {
 		const other = fontStem(family);
 		if (stem && other && (stem === other || stem.startsWith(`${other} `) || other.startsWith(`${stem} `))) return 2;
-		return kind && fontKind(family) === kind ? 1 : 0;
+		if (kind && fontKind(family) === kind) return 1;
+		// Liberation Sans is closer to Liberation Mono than a font of another maker.
+		return stem && other && stem.split(" ")[0] === other.split(" ")[0] ? 0.5 : 0;
 	};
 	let best = candidates[0]!;
 	let bestScore = score(best.family);
@@ -936,7 +1039,7 @@ export function buildFontCheckPlans(
 		if (file.error || (!file.missing.length && !file.gaps?.length && !file.unused?.length && !file.fonts?.length)) continue;
 		const attach = new Map<string, SubtitleFileFontSource>();
 		const maps: { from: string; to: string; tracks?: number[] }[] = [];
-		const fallbacks: { from: string; to: string; chars: string; keep: string }[] = [];
+		const fallbacks: { from: string; to: string; chars: string; keep: string; tracks?: number[] }[] = [];
 		let restore = false;
 		// The tracks whose text in a font all goes to another font, by name, so their gaps go with it.
 		const replacedTracks = new Map<string, Set<number>>();
@@ -973,24 +1076,30 @@ export function buildFontCheckPlans(
 			// A family is removed once no track draws text in it.
 			if (font.tracks.every((track) => moved.has(track.id))) replacedAttachments.push(...font.attachments);
 		}
+		const languageOf = (id: number) => file.tracks.find((t) => t.id === id)?.language || "und";
 		for (const gap of file.gaps ?? []) {
-			const chosen = request.fallbacks?.find((f) => f.key === gap.key);
 			const folderGap = gapOf.get(gap.key);
 			const replaced = replacedTracks.get(gap.key.split("\n")[0]!);
-			if (!chosen || !folderGap || gap.tracks.every((id) => replaced?.has(id))) continue;
-			if (chosen.to === RESTORE) {
-				if (gap.restorable) restore = true;
-				else unreachable.push({ fileName: file.fileName, font: folderGap.font, to: folderGap.font });
-				continue;
+			if (!folderGap) continue;
+			for (const chosen of (request.fallbacks ?? []).filter((f) => f.key === gap.key)) {
+				// A fix for one language reaches only its tracks, and lines already moved to another font need none.
+				const tracks = gap.tracks.filter((id) => (!chosen.language || languageOf(id) === chosen.language) && !replaced?.has(id));
+				if (!tracks.length) continue;
+				if (chosen.to === RESTORE) {
+					if (gap.restorable) restore = true;
+					else unreachable.push({ fileName: file.fileName, font: folderGap.font, to: folderGap.font });
+					continue;
+				}
+				const target = normalizeFontName(chosen.to);
+				const fit = gap.fits.find((f) => normalizeFontName(f.family) === target);
+				const brought = libraryByFamily.get(target);
+				const only = chosen.language ? { tracks } : {};
+				if (fit && !fit.library) fallbacks.push({ from: folderGap.font, to: fit.family, chars: gap.missing, keep: fit.keep, ...only });
+				else if (fit && brought) {
+					fallbacks.push({ from: folderGap.font, to: brought[0]!.family, chars: gap.missing, keep: fit.keep, ...only });
+					for (const font of brought) attach.set(font.path, font);
+				} else unreachable.push({ fileName: file.fileName, font: folderGap.font, to: chosen.to });
 			}
-			const target = normalizeFontName(chosen.to);
-			const fit = gap.fits.find((f) => normalizeFontName(f.family) === target);
-			const brought = libraryByFamily.get(target);
-			if (fit && !fit.library) fallbacks.push({ from: folderGap.font, to: fit.family, chars: gap.missing, keep: fit.keep });
-			else if (fit && brought) {
-				fallbacks.push({ from: folderGap.font, to: brought[0]!.family, chars: gap.missing, keep: fit.keep });
-				for (const font of brought) attach.set(font.path, font);
-			} else unreachable.push({ fileName: file.fileName, font: folderGap.font, to: chosen.to });
 		}
 		for (const key of file.missing) {
 			const upload = uploadByKey.get(key);

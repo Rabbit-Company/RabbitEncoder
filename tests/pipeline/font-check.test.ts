@@ -22,7 +22,7 @@ import {
 	type FontCheckUpload,
 } from "../../src/pipeline/font-check";
 import type { GlyphGap } from "../../src/subtitles/glyph-fallback";
-import { buildRepairMkvpropeditArgs, identifyMatroska, isMetadataOnlyRepair, runRepairJob } from "../../src/pipeline/repair";
+import { applyFontFix, buildRepairMkvpropeditArgs, identifyMatroska, isMetadataOnlyRepair, runRepairJob } from "../../src/pipeline/repair";
 
 const sub = (id: number, language = "ru"): RepairAuditTrack => ({
 	id,
@@ -231,7 +231,9 @@ describe("fonts that lack characters", () => {
 			face("Noto Sans Thai", "ก", "ยาซ่abc"),
 			face("Arial", "abc"),
 		]);
-		expect(gaps).toEqual([{ key: "noto sans 2\nThai", tracks: [14], lines: 2, missing: "ซยา่", has: "●", fits: [{ family: "Noto Sans Thai", keep: "●" }] }]);
+		expect(gaps).toEqual([
+			{ key: "noto sans 2\nThai", tracks: [14], lines: 2, trackLines: [2], missing: "ซยา่", has: "●", fits: [{ family: "Noto Sans Thai", keep: "●" }] },
+		]);
 		expect(details.get("noto sans 2\nThai")).toEqual({ font: "Noto Sans 2", script: "Thai", samples: ["ยา●ซ่า"] });
 	});
 
@@ -1013,5 +1015,122 @@ describe("fonts in the videos", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	describe("letters a font lacks", () => {
+		const fit = (family: string, library = false) => ({ family, ...(library ? { library: true as const } : {}) });
+		const episode = (name: string): FontCheckFile => ({
+			...file(name, [], ["DPix_8pt", "Open Sans", "Liberation Sans", "Cut Sans"]),
+			tracks: [sub(2, "ru"), sub(3, "sl"), sub(4, "en")],
+			fonts: [
+				carried("dpix_8pt", "DPix_8pt", 5, 80_000, {
+					names: ["DPix_8pt"],
+					tracks: [track(2, 14, [], ["Похоже"]), track(3, 14, [fit("Liberation Sans"), fit("Noto Sans", true)], ["Očitno"])],
+				}),
+				carried("open sans", "Open Sans", 6, 200_000, { tracks: [track(4, 300, [fit("Liberation Sans")], ["Hi"])] }),
+				carried("cut sans", "Cut Sans", 7, 10_000, { rabbit: true, tracks: [track(4, 5, [], ["Hi"])] }),
+				carried("liberation sans", "Liberation Sans", 8, 400_000, { tracks: [track(4, 10, [], ["Hi"])] }),
+			],
+			gaps: [
+				{
+					key: "dpix_8pt\nLatin",
+					tracks: [3],
+					lines: 3,
+					trackLines: [3],
+					missing: "č",
+					has: "Oitno",
+					fits: [
+						{ family: "Liberation Sans", keep: "" },
+						{ family: "Noto Sans", keep: "", library: true },
+					],
+				},
+				{ key: "open sans\nSymbols", tracks: [4], lines: 2, trackLines: [2], missing: "♪", has: "", fits: [{ family: "Liberation Sans", keep: "" }] },
+				{ key: "cut sans\nLatin", tracks: [4], lines: 1, trackLines: [1], missing: "é", has: "", fits: [], restorable: true },
+			],
+		});
+		const folder = [episode("E01.mkv"), episode("E02.mkv")];
+
+		test("marks the lines of a language with letters the font lacks, first, with the fixes and the one to suggest", () => {
+			const result = summarizeFontCheck(
+				"/show",
+				folder,
+				new Map(),
+				new Map([["dpix_8pt\nLatin", { font: "DPix_8pt", script: "Latin", samples: ["Očitno ne razumeš"] }]]),
+			);
+			// Fonts with a problem come first, the largest of them first.
+			expect(result.fonts!.map((f) => f.family)).toEqual(["Open Sans", "DPix_8pt", "Cut Sans", "Liberation Sans"]);
+			const dpix = result.fonts!.find((f) => f.key === "dpix_8pt")!;
+			expect(dpix.languages.map((l) => l.language)).toEqual(["sl", "ru"]);
+			expect(dpix.languages[1]!.problem).toBeUndefined();
+			// A letter is missing, so all the Slovenian lines go to a font the videos carry.
+			expect(dpix.languages[0]!.problem).toEqual({
+				missing: "č",
+				lines: 6,
+				files: 2,
+				samples: ["Očitno ne razumeš"],
+				gaps: ["dpix_8pt\nLatin"],
+				fallbacks: [
+					{ family: "Liberation Sans", files: 2 },
+					{ family: "Noto Sans", files: 2, library: { size: 0 } },
+				],
+				suggestion: { kind: "replace", family: "Liberation Sans" },
+			});
+			// Only a symbol is missing, so only the text with it moves.
+			const open = result.fonts!.find((f) => f.key === "open sans")!;
+			expect(open.languages[0]!.problem!.suggestion).toEqual({ kind: "fallback", family: "Liberation Sans" });
+			// Rabbit cut the letter out, so it gives it back.
+			const cut = result.fonts!.find((f) => f.key === "cut sans")!;
+			expect(cut.languages[0]!.problem).toMatchObject({ missing: "é", restorable: 2, suggestion: { kind: "restore" } });
+		});
+
+		test("draws the text with missing letters of one language in another font, and none of the lines already moved", () => {
+			const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-letters-"));
+			try {
+				const result = summarizeFontCheck("/show", folder, new Map());
+				const { plans } = buildFontCheckPlans(
+					result,
+					{
+						maps: [],
+						replace: [{ key: "dpix_8pt", language: "sl", to: "Liberation Sans" }],
+						fallbacks: [
+							{ key: "open sans\nSymbols", language: "en", to: "Liberation Sans" },
+							{ key: "dpix_8pt\nLatin", language: "sl", to: "Liberation Sans" },
+						],
+						replaceTarget: true,
+					},
+					[],
+					join(root, "work"),
+				);
+				expect(plans).toHaveLength(2);
+				expect(plans[0]!.fontFix).toMatchObject({
+					maps: [{ from: "DPix_8pt", to: "Liberation Sans", tracks: [3] }],
+					fallbacks: [{ from: "open sans", to: "Liberation Sans", chars: "♪", keep: "", tracks: [4] }],
+				});
+				// The Russian lines still draw in DPix_8pt.
+				expect(plans[0]!.fontFix!.remove).toBeUndefined();
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test("renames and draws in a fallback only in the tracks a fix names", () => {
+			const doc = [
+				"[V4+ Styles]",
+				"Format: Name, Fontname",
+				"Style: Sign,DPix_8pt",
+				"[Events]",
+				"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+				"Dialogue: 0,0:00:00.00,0:00:01.00,Sign,,0,0,0,,Očitno",
+			].join("\n");
+			const fix = {
+				maps: [{ from: "DPix_8pt", to: "Liberation Sans", tracks: [3] }],
+				fallbacks: [{ from: "DPix_8pt", to: "Noto Sans", chars: "č", keep: "", tracks: [5] }],
+				attachments: [],
+				workDir: "/tmp/x",
+			};
+			expect(applyFontFix(doc, fix, 3)).toContain("Style: Sign,Liberation Sans");
+			expect(applyFontFix(doc, fix, 5)).toContain("\\fnNoto Sans");
+			expect(applyFontFix(doc, fix, 2)).toBe(doc);
+		});
 	});
 });
