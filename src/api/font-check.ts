@@ -174,10 +174,12 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 			const replace = (raw.replace ?? []).map((entry) => {
 				const font = typeof entry?.key === "string" ? fonts.get(entry.key) : undefined;
 				const to = typeof entry?.to === "string" ? entry.to.trim() : "";
-				if (!font || font.rabbit || !font.replacements.some((r) => normalizeFontName(r.family) === normalizeFontName(to)))
+				const language = font?.languages.find((l) => l.language === entry?.language);
+				if (!font || font.rabbit || !language?.replacements.some((r) => normalizeFontName(r.family) === normalizeFontName(to)))
 					throw new Error("Invalid font replacement");
-				return { key: font.key, to };
+				return { key: font.key, language: language.language, to };
 			});
+			if (new Set(replace.map((r) => `${r.key}\n${r.language}`)).size < replace.length) throw new Error("Invalid font replacement");
 			if (!uploads.length && !maps.length && !library.length && !fallbacks.length && !remove.length && !replace.length)
 				throw new Error("Choose a fix for at least one font");
 			const wanted = new Set(

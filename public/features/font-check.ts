@@ -1,6 +1,7 @@
 import type {
 	FontCheckFile,
 	FontCheckFont,
+	FontCheckFontLanguage,
 	FontCheckGap,
 	FontCheckMissing,
 	FontCheckProgress,
@@ -172,15 +173,24 @@ function reach(): { files: number; unreachable: number } {
 		}
 		if (file.unused?.some((family) => removals.has(family.key))) fixed = true;
 		for (const font of file.fonts ?? []) {
-			const to = replacements.get(font.key);
-			if (!to || font.rabbit) continue;
-			if (!font.tracks.length || font.fits.some((f) => normalize(f.family) === normalize(to))) fixed = true;
-			else unreachable++;
+			if (font.rabbit) continue;
+			const chosen = [...replacements].filter(([key]) => key.split("\n")[0] === font.key);
+			if (chosen.length && !font.tracks.length) fixed = true;
+			for (const [key, to] of chosen) {
+				const tracks = font.tracks.filter((t) => trackLabel(file, t.id) === key.split("\n")[1]);
+				if (!tracks.length) continue;
+				if (tracks.every((t) => t.fits.some((f) => normalize(f.family) === normalize(to)))) fixed = true;
+				else unreachable++;
+			}
 		}
 		if (fixed) files++;
 	}
 	return { files, unreachable };
 }
+
+const trackLabel = (file: FontCheckFile, id: number) => file.tracks.find((t) => t.id === id)?.language || "und";
+
+const replacementKey = (font: FontCheckFont, language: string) => `${font.key}\n${language}`;
 
 const folderOf = (path: string): string => path.slice(0, path.lastIndexOf("/"));
 
@@ -372,11 +382,6 @@ function previewHtml(label: string, id: string | undefined, text: string): strin
 	return `<div class="fontcheck-preview"><span class="fontcheck-preview-label">${escapeHtml(label)}</span><span class="fontcheck-preview-text" data-fontcheck-preview="${escapeHtml(id)}" style="font-family: '${previewFamily(id)}', var(--font-body)">${escapeHtml(text)}</span></div>`;
 }
 
-const trackLabel = (file: FontCheckFile, id: number) => {
-	const track = file.tracks.find((t) => t.id === id);
-	return track?.language || `track ${id}`;
-};
-
 function episodesHtml(font: FontCheckFont): string {
 	const rows = (result?.files ?? []).flatMap((file) => {
 		const carried = file.fonts?.find((f) => f.key === font.key);
@@ -390,55 +395,65 @@ function episodesHtml(font: FontCheckFont): string {
 	return `<details class="fontcheck-episodes"${openEpisodes.has(font.key) ? " open" : ""}><summary data-fontcheck-episodes="${escapeHtml(font.key)}">${plural(rows.length, "video")}</summary><ul>${rows.join("")}</ul></details>`;
 }
 
-function replaceSelect(font: FontCheckFont, using: number): string {
-	const chosen = replacements.get(font.key) ?? "";
+function replaceSelect(font: FontCheckFont, lang: FontCheckFontLanguage): string {
+	const chosen = replacements.get(replacementKey(font, lang.language)) ?? "";
 	const total = result?.files.length ?? 0;
-	// Counted over the videos whose subtitles use the font.
+	// Counted over the videos with lines of this language in the font.
+	const using = lang.files;
 	const fitsAll = using === 1 ? "fits the video" : using === total ? "fits every video" : `fits all ${using} videos`;
-	const option = (r: FontCheckFont["replacements"][number]) =>
+	const option = (r: FontCheckFontLanguage["replacements"][number]) =>
 		`<option value="${escapeHtml(r.family)}"${normalize(r.family) === normalize(chosen) ? " selected" : ""}>Use ${escapeHtml(r.family)} (${
 			r.library ? `attached, +${size(r.library.size)}, ` : ""
 		}${r.files === using ? fitsAll : `fits ${r.files} of ${using} videos`})</option>`;
-	const group = (label: string, list: FontCheckFont["replacements"]) =>
+	const group = (label: string, list: FontCheckFontLanguage["replacements"]) =>
 		list.length ? `<optgroup label="${escapeHtml(label)}">${list.map(option).join("")}</optgroup>` : "";
-	return `<select class="select-input" data-fontcheck-replace="${escapeHtml(font.key)}" ${queueing ? "disabled" : ""}>
-		<option value="">Keep it</option>
+	return `<select class="select-input" data-fontcheck-replace="${escapeHtml(replacementKey(font, lang.language))}" ${queueing ? "disabled" : ""}>
+		<option value="">Keep ${escapeHtml(font.family)}</option>
 		${group(
 			"Already in the videos, no extra size",
-			font.replacements.filter((r) => !r.library),
+			lang.replacements.filter((r) => !r.library),
 		)}
 		${group(
 			"From the font library",
-			font.replacements.filter((r) => r.library),
+			lang.replacements.filter((r) => r.library),
 		)}
 	</select>`;
 }
 
+/** The lines of one language in a font, with the font to draw them in instead. */
+function languageRow(font: FontCheckFont, lang: FontCheckFontLanguage): string {
+	const chosen = replacements.get(replacementKey(font, lang.language));
+	const replacement = chosen ? lang.replacements.find((r) => normalize(r.family) === normalize(chosen)) : undefined;
+	const sample = lang.samples.slice(0, 2).join("  /  ") || font.family;
+	const fix = font.rabbit
+		? ""
+		: lang.replacements.length
+			? replaceSelect(font, lang)
+			: '<small class="fontcheck-family-note">No other font has every letter these lines use</small>';
+	return `<div class="fontcheck-language">
+		<span class="fontcheck-language-name">${escapeHtml(lang.language)} subtitles, ${plural(lang.lines, "line")}${lang.files === font.files ? "" : ` in ${plural(lang.files, "video")}`}</span>
+		<span class="fontcheck-fix">${fix}</span>
+		${previewHtml("Now", font.preview, sample)}
+		${replacement ? previewHtml(replacement.family, replacement.preview, sample) : ""}
+	</div>`;
+}
+
 function familyRow(font: FontCheckFont): string {
 	const files = result?.files ?? [];
-	const using = files.filter((file) => file.fonts?.some((f) => f.key === font.key && f.tracks.length)).length;
-	const chosen = replacements.get(font.key);
-	const replacement = chosen ? font.replacements.find((r) => normalize(r.family) === normalize(chosen)) : undefined;
+	const chosen = font.languages.some((lang) => replacements.has(replacementKey(font, lang.language)));
 	const where = font.files === files.length ? "every video" : plural(font.files, "video");
-	const usage = font.languages.length
-		? font.languages.map((l) => `${l.language} ${plural(l.lines, "line")}${l.files === font.files ? "" : ` in ${plural(l.files, "video")}`}`).join(", ")
-		: "No subtitle line uses it.";
-	const sample = font.samples.slice(0, 2).join("  /  ") || font.family;
-	const fix = font.rabbit
+	const note = font.rabbit
 		? '<small class="fontcheck-family-note">Made by Rabbit from the font group</small>'
 		: !font.lines
 			? '<small class="fontcheck-family-note">Unused, it can be removed above</small>'
-			: font.replacements.length
-				? replaceSelect(font, using)
-				: '<small class="fontcheck-family-note">No other font has every letter it draws</small>';
+			: "";
 	return `<div class="subfiles-font fontcheck-family${chosen ? " is-chosen" : ""}">
 		<span class="subfiles-font-name" title="${escapeHtml(font.family)}">${escapeHtml(font.family)}</span>
 		<span class="fontcheck-unused-size" title="${escapeHtml(`${size(font.size)} in ${where}`)}">${size(font.size)}</span>
-		<span class="fontcheck-fix">${fix}</span>
+		<span class="fontcheck-fix">${note}</span>
 		<span class="subfiles-font-used fontcheck-family-where">${escapeHtml(where)}</span>
-		<small class="fontcheck-family-usage">${escapeHtml(usage)}</small>
-		${previewHtml("Now", font.preview, sample)}
-		${replacement ? previewHtml(replacement.family, replacement.preview, sample) : ""}
+		${font.languages.map((lang) => languageRow(font, lang)).join("")}
+		${font.lines ? "" : previewHtml("Now", font.preview, font.family)}
 		${episodesHtml(font)}
 	</div>`;
 }
@@ -447,7 +462,7 @@ function familiesHtml(): string {
 	const fonts = result?.fonts ?? [];
 	if (!fonts.length) return "";
 	return `<h3 class="fontcheck-section">Fonts in the videos</h3>
-		<p class="fontcheck-note">Every font attached to the videos, the largest first, with the subtitles that draw text in it. Each preview is text the subtitles draw in that font. Replacing a font draws all of its text in another font that has every letter it uses, then removes it from the videos, which remuxes them.</p>
+		<p class="fontcheck-note">Every font attached to the videos, the largest first, with the subtitles that draw text in it. Each preview is text the subtitles draw in that font. Each language that draws text in a font can be moved to another font that has every letter its lines use, so a font two languages share can be swapped in one of them alone. A font no language draws in anymore is removed from the videos. Both remux them.</p>
 		<div class="subfiles-font-list">${fonts.map(familyRow).join("")}</div>`;
 }
 
@@ -732,7 +747,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		library: chosen.flatMap(([key, fix]) => (fix.kind === "library" ? [{ key, family: fix.family }] : [])),
 		fallbacks: [...gapFixes].map(([key, to]) => ({ key, to })),
 		remove: [...removals],
-		replace: [...replacements].map(([key, to]) => ({ key, to })),
+		replace: [...replacements].map(([key, to]) => ({ key: key.split("\n")[0]!, language: key.split("\n")[1]!, to })),
 		replaceTarget: (byId("fontcheck-save-mode") as HTMLSelectElement).value === "existing",
 	};
 	// An upload a mapping points at travels with it.

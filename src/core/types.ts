@@ -981,7 +981,7 @@ export interface RepairPlan {
 
 export interface RepairFontFix {
 	/** Fonts to point the target's ASS tracks at instead, such as a missing "Calligrapher" at the attached "Noto Sans". */
-	maps: { from: string; to: string }[];
+	maps: { from: string; to: string; tracks?: number[] }[];
 	/** Text in `from` holding any of `chars` to draw in `to`, all but `keep`, which `from` has and `to` lacks. */
 	fallbacks?: { from: string; to: string; chars: string; keep: string }[];
 	/** Attachments of the target to remove, by mkvmerge ID, with the file name they had when chosen. */
@@ -1639,12 +1639,14 @@ export interface FontCheckFileFont {
 	rabbit?: true;
 	/** The names the subtitles call it by, as they write them. */
 	names: string[];
-	/** Subtitle tracks that draw text in it, with how many lines each. */
-	tracks: { id: number; lines: number }[];
+	/**
+	 * Subtitle tracks that draw text in it, with how many lines each, some of
+	 * the text, and the families that draw all of it: ones the video carries,
+	 * and library ones it does not.
+	 */
+	tracks: { id: number; lines: number; samples: string[]; fits: { family: string; library?: true }[] }[];
 	/** Characters drawn in it. */
 	chars: string;
-	/** Families that draw every one of them: ones the video carries, and library ones it does not. */
-	fits: { family: string; library?: true }[];
 }
 
 /** A font family the videos carry, with the subtitles that draw text in it. */
@@ -1656,14 +1658,23 @@ export interface FontCheckFont {
 	/** Bytes it takes in all of them. */
 	size: number;
 	rabbit?: true;
-	/** Lines drawn in it, by the language of their tracks. */
-	languages: { language: string; files: number; lines: number }[];
+	/** Lines drawn in it, by the language of their tracks, each with the families to draw them in instead. */
+	languages: FontCheckFontLanguage[];
 	lines: number;
 	/** Text drawn in it, to preview it with. */
 	samples: string[];
 	/** Id of a copy to preview it with. */
 	preview?: string;
-	/** Families to draw its text in instead, with the videos each fits, the one fitting most first. */
+}
+
+/** The lines of one language drawn in a font the videos carry. */
+export interface FontCheckFontLanguage {
+	language: string;
+	/** Videos with such lines. */
+	files: number;
+	lines: number;
+	samples: string[];
+	/** Families to draw these lines in instead, with the videos each fits, the one fitting most first. */
 	replacements: { family: string; files: number; library?: { size: number }; preview?: string }[];
 }
 
@@ -1775,7 +1786,7 @@ export interface FontCheckJobRequest {
 	fallbacks?: { key: string; to: string }[];
 	/** Families no subtitle line uses to remove, by key. */
 	remove?: string[];
-	/** Families to draw all their text in another family instead, then remove, by key. */
-	replace?: { key: string; to: string }[];
+	/** Lines of one language to draw in another family instead, by font key. A family left with no lines is removed. */
+	replace?: { key: string; language: string; to: string }[];
 	replaceTarget: boolean;
 }

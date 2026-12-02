@@ -984,7 +984,10 @@ function sanitizeFontFix(raw: unknown): RepairFontFix | null {
 		const from = checkedText(map?.from, 200);
 		const to = checkedText(map?.to, 200);
 		if (!from || !to || /[,\\{}]/.test(from + to)) throw new Error("Invalid font mapping");
-		return { from, to };
+		if (map.tracks === undefined) return { from, to };
+		if (!Array.isArray(map.tracks) || map.tracks.length > 100 || !map.tracks.every((id) => Number.isInteger(id) && id >= 0))
+			throw new Error("Invalid font mapping");
+		return { from, to, tracks: [...map.tracks] };
 	});
 	if (fix.fallbacks !== undefined && (!Array.isArray(fix.fallbacks) || fix.fallbacks.length > 300)) throw new Error("Invalid font fallbacks");
 	const fallbacks = (fix.fallbacks ?? []).map((fallback) => {
@@ -1013,9 +1016,9 @@ function sanitizeFontFix(raw: unknown): RepairFontFix | null {
 	return { maps, ...(fallbacks.length ? { fallbacks } : {}), ...(remove.length ? { remove } : {}), attachments, workDir };
 }
 
-/** A font fix's renames, then its fallbacks, applied to one ASS document. */
-export function applyFontFix(text: string, fix: RepairFontFix | undefined): string {
-	const renames = fontFixRenames(fix);
+/** A font fix's renames, then its fallbacks, applied to the ASS document of track `trackId`. */
+export function applyFontFix(text: string, fix: RepairFontFix | undefined, trackId: number): string {
+	const renames = fontFixRenames(fix, trackId);
 	const renamed = renames.length ? renameAssFonts(text, renames) : text;
 	const fallbacks = (fix?.fallbacks ?? []).map((f) => ({ from: f.from, to: f.to, chars: codepointSet(f.chars), keep: codepointSet(f.keep) }));
 	return applyFontFallbacks(renamed, fallbacks);
@@ -1023,9 +1026,11 @@ export function applyFontFix(text: string, fix: RepairFontFix | undefined): stri
 
 const codepointSet = (text: string) => new Set([...text].map((ch) => ch.codePointAt(0)!));
 
-/** The ASS renames a font fix makes. */
-export function fontFixRenames(fix: RepairFontFix | undefined): AssFontRename[] {
-	return (fix?.maps ?? []).map((map) => ({ names: new Set([normalizeFontName(map.from)]), from: map.from, to: map.to }));
+/** The ASS renames a font fix makes in track `trackId`. A map naming tracks renames only in those. */
+export function fontFixRenames(fix: RepairFontFix | undefined, trackId: number): AssFontRename[] {
+	return (fix?.maps ?? [])
+		.filter((map) => !map.tracks || map.tracks.includes(trackId))
+		.map((map) => ({ names: new Set([normalizeFontName(map.from)]), from: map.from, to: map.to }));
 }
 
 /** mkvpropedit or mkvmerge arguments attaching the fonts of a font fix. */
@@ -2057,7 +2062,8 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 		if (plan.fontFix?.maps.length || plan.fontFix?.fallbacks?.length) {
 			setStep(S_PREPARE, { progress: 54, detail: "Pointing subtitles at the fonts the file has" });
 			for (const item of extracted)
-				if (item.plan.source === "target" && item.kind === "ass" && item.rawText !== undefined) item.rawText = applyFontFix(item.rawText, plan.fontFix);
+				if (item.plan.source === "target" && item.kind === "ass" && item.rawText !== undefined)
+					item.rawText = applyFontFix(item.rawText, plan.fontFix, item.plan.trackId);
 			for (const trackPlan of plan.tracks.filter((track) => track.source === "target" && track.mode === "copy")) {
 				const track = findTrack(targetId, trackPlan);
 				if (!isRabbitProcessable(track) || extractedExtension(track) !== ".ass") continue;
@@ -2068,12 +2074,12 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 					checkCancelled();
 					if (extract.code !== 0) throw new Error(`Could not extract subtitle track ${trackPlan.trackId}: ${(extract.stderr || extract.stdout).slice(-500)}`);
 					const text = readFileSync(out, "utf-8");
-					const renamed = applyFontFix(text, plan.fontFix);
+					const renamed = applyFontFix(text, plan.fontFix, trackPlan.trackId);
 					// A track the fix does not change is copied as it is.
 					if (renamed === text) continue;
 					writeFileSync(out, renamed, "utf-8");
 					prepared.push({ plan: trackPlan, path: out });
-				} else writeFileSync(item.path, applyFontFix(readFileSync(item.path, "utf-8"), plan.fontFix), "utf-8");
+				} else writeFileSync(item.path, applyFontFix(readFileSync(item.path, "utf-8"), plan.fontFix, trackPlan.trackId), "utf-8");
 			}
 		}
 		// Subtitles that do not follow the audio are moved, before any are ended with the video.
