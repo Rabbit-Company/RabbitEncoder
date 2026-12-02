@@ -1,4 +1,5 @@
 import { normalizeFontName } from "./ass-classifier";
+import { faceUsage } from "./face-usage";
 import { assDialogueLines, drawnText, type AssPiece } from "./ass-runs";
 
 const SCRIPTS: [string, RegExp][] = [
@@ -190,4 +191,79 @@ export function applyFontFallbacks(doc: string, fallbacks: readonly FontFallback
 		changed = true;
 	}
 	return changed ? lines.join("") : doc;
+}
+
+/** One face of a family text can be drawn in instead, with the characters it draws. */
+export interface FallbackFace {
+	/** Normalized names it answers to. */
+	names: string[];
+	bold: boolean;
+	italic: boolean;
+	codepoints: Set<number>;
+}
+
+export interface FallbackFamily {
+	family: string;
+	faces: FallbackFace[];
+}
+
+/** The characters of the face libass would pick for a name, bold and italic: the face of that name closest in style. */
+export function closestFaceCoverage(faces: readonly FallbackFace[], font: string, bold: boolean, italic: boolean): Set<number> | undefined {
+	let best: FallbackFace | undefined;
+	let bestScore = Infinity;
+	for (const face of faces) {
+		if (!face.names.includes(font)) continue;
+		const score = Number(face.bold !== bold) + Number(face.italic !== italic);
+		if (score < bestScore) [best, bestScore] = [face, score];
+	}
+	return best?.codepoints;
+}
+
+export interface ChosenFallback {
+	gap: GlyphGap;
+	family: FallbackFamily;
+	rule: FontFallback;
+}
+
+/**
+ * A family for each gap of `doc` that draws every character the gap lacks,
+ * and leaves no other text of its lines undrawn. The families that draw the
+ * most text of `doc` already are tried first, so the text goes to the font
+ * the rest of the track reads in. Families tied on that keep their order.
+ * Gaps no family can fill whole come back in `unfixed`.
+ */
+export function chooseFontFallbacks(
+	doc: string,
+	coverageOf: (font: string, bold: boolean, italic: boolean) => Set<number> | undefined,
+	families: readonly FallbackFamily[],
+): { chosen: ChosenFallback[]; unfixed: GlyphGap[] } {
+	const gaps = findGlyphGaps(doc, coverageOf);
+	if (!gaps.length) return { chosen: [], unfixed: [] };
+	const usage = faceUsage([doc]);
+	const drawn = (family: FallbackFamily) => Math.max(0, ...family.faces.flatMap((face) => face.names.map((name) => usage.get(name)?.codepoints.size ?? 0)));
+	const ranked = families.map((family, i) => ({ family, i, drawn: drawn(family) })).sort((a, b) => b.drawn - a.drawn || a.i - b.i);
+	const before = undrawnByLine(doc, coverageOf);
+	const chosen: ChosenFallback[] = [];
+	const unfixed: GlyphGap[] = [];
+	for (const gap of gaps) {
+		let pick: ChosenFallback | undefined;
+		for (const { family } of ranked) {
+			if (family.faces.some((face) => face.names.includes(gap.font))) continue;
+			const all = new Set(family.faces.flatMap((face) => [...face.codepoints]));
+			if (![...gap.missing].every((cp) => all.has(cp))) continue;
+			const keep = new Set([...gap.needed].filter((cp) => !gap.missing.has(cp) && !all.has(cp)));
+			const rule: FontFallback = { from: gap.name, to: family.family, chars: gap.missing, ...(keep.size ? { keep } : {}) };
+			const after = (font: string, bold: boolean, italic: boolean) => closestFaceCoverage(family.faces, font, bold, italic) ?? coverageOf(font, bold, italic);
+			let leaves = false;
+			for (const [line, cps] of undrawnByLine(applyFontFallbacks(doc, [rule]), after))
+				if ([...cps].some((cp) => gap.missing.has(cp) || !before.get(line)?.has(cp))) leaves = true;
+			if (!leaves) {
+				pick = { gap, family, rule };
+				break;
+			}
+		}
+		if (pick) chosen.push(pick);
+		else unfixed.push(gap);
+	}
+	return { chosen, unfixed };
 }

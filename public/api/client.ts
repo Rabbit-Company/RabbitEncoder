@@ -1456,6 +1456,13 @@ export async function fetchFontCheck(id: string): Promise<FontCheckProgress> {
 	return data;
 }
 
+/** A font of a font check, to draw text in it. */
+export async function fetchFontCheckFont(id: string, preview: string): Promise<ArrayBuffer> {
+	const response = await authFetch(`${API}/api/font-check/scan/${encodeURIComponent(id)}/font/${encodeURIComponent(preview)}`);
+	if (!response.ok) throw new Error("Could not load the font");
+	return response.arrayBuffer();
+}
+
 export async function cancelFontCheck(id: string): Promise<void> {
 	await authFetch(`${API}/api/font-check/scan/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

@@ -1,5 +1,23 @@
-import type { FontCheckGap, FontCheckMissing, FontCheckProgress, FontCheckResult, FontCheckUnused, SubtitleFileFontSource } from "../types";
-import { cancelFontCheck, createFontCheckJobs, fetchFontCheck, fetchFonts, startFontCheck, uploadLibraryFont, uploadSubtitleFont } from "../api/client";
+import type {
+	FontCheckFile,
+	FontCheckFont,
+	FontCheckGap,
+	FontCheckMissing,
+	FontCheckProgress,
+	FontCheckResult,
+	FontCheckUnused,
+	SubtitleFileFontSource,
+} from "../types";
+import {
+	cancelFontCheck,
+	createFontCheckJobs,
+	fetchFontCheck,
+	fetchFontCheckFont,
+	fetchFonts,
+	startFontCheck,
+	uploadLibraryFont,
+	uploadSubtitleFont,
+} from "../api/client";
 import { buttonById, byId, inputById } from "../shared/dom";
 import { errorMessage } from "../shared/errors";
 import { openMkvVideosPicker, openRepairFolderPicker } from "./repair";
@@ -35,6 +53,12 @@ const fixes = new Map<string, Fix>();
 const gapFixes = new Map<string, string>();
 /** Unused families to remove, by key. */
 const removals = new Set<string>();
+/** The family each font's text is drawn in instead, by font key. */
+const replacements = new Map<string, string>();
+/** Fonts whose list of videos is open, by key. */
+const openEpisodes = new Set<string>();
+/** Preview fonts loaded or loading, by scan and id. */
+const previewFonts = new Map<string, Promise<void>>();
 
 const escapeHtml = (value: unknown): string =>
 	String(value ?? "")
@@ -147,6 +171,12 @@ function reach(): { files: number; unreachable: number } {
 			else unreachable++;
 		}
 		if (file.unused?.some((family) => removals.has(family.key))) fixed = true;
+		for (const font of file.fonts ?? []) {
+			const to = replacements.get(font.key);
+			if (!to || font.rabbit) continue;
+			if (!font.tracks.length || font.fits.some((f) => normalize(f.family) === normalize(to))) fixed = true;
+			else unreachable++;
+		}
 		if (fixed) files++;
 	}
 	return { files, unreachable };
@@ -312,6 +342,115 @@ function gapsHtml(): string {
 		<div class="subfiles-font-list">${gaps.map(gapRow).join("")}</div>`;
 }
 
+const previewFamily = (id: string) => `fontcheck-preview-${id}`;
+
+/** Loads the fonts the previews on the page draw in, each once. */
+function loadPreviews(): void {
+	if (!scanId) return;
+	const scan = scanId;
+	for (const el of byId("fontcheck-results").querySelectorAll<HTMLElement>("[data-fontcheck-preview]")) {
+		const id = el.dataset.fontcheckPreview!;
+		const key = `${scan}/${id}`;
+		if (previewFonts.has(key)) continue;
+		previewFonts.set(
+			key,
+			fetchFontCheckFont(scan, id)
+				.then(async (data) => {
+					const face = new FontFace(previewFamily(id), data);
+					await face.load();
+					document.fonts.add(face);
+				})
+				.catch(() => {
+					/* the preview stays in the page's font */
+				}),
+		);
+	}
+}
+
+function previewHtml(label: string, id: string | undefined, text: string): string {
+	if (!id) return "";
+	return `<div class="fontcheck-preview"><span class="fontcheck-preview-label">${escapeHtml(label)}</span><span class="fontcheck-preview-text" data-fontcheck-preview="${escapeHtml(id)}" style="font-family: '${previewFamily(id)}', var(--font-body)">${escapeHtml(text)}</span></div>`;
+}
+
+const trackLabel = (file: FontCheckFile, id: number) => {
+	const track = file.tracks.find((t) => t.id === id);
+	return track?.language || `track ${id}`;
+};
+
+function episodesHtml(font: FontCheckFont): string {
+	const rows = (result?.files ?? []).flatMap((file) => {
+		const carried = file.fonts?.find((f) => f.key === font.key);
+		if (!carried) return [];
+		const tracks = carried.tracks.map((t) => `${trackLabel(file, t.id)} ${plural(t.lines, "line")}`).join(", ") || "No line uses it";
+		const titles = carried.tracks.map((t) => file.tracks.find((track) => track.id === t.id)?.title).filter(Boolean);
+		return [
+			`<li><span class="fontcheck-episode-name" title="${escapeHtml(file.path)}">${escapeHtml(file.fileName)}</span><span class="fontcheck-episode-size">${size(carried.size)}</span><span title="${escapeHtml(titles.join("\n"))}">${escapeHtml(tracks)}</span></li>`,
+		];
+	});
+	return `<details class="fontcheck-episodes"${openEpisodes.has(font.key) ? " open" : ""}><summary data-fontcheck-episodes="${escapeHtml(font.key)}">${plural(rows.length, "video")}</summary><ul>${rows.join("")}</ul></details>`;
+}
+
+function replaceSelect(font: FontCheckFont, using: number): string {
+	const chosen = replacements.get(font.key) ?? "";
+	const total = result?.files.length ?? 0;
+	// Counted over the videos whose subtitles use the font.
+	const fitsAll = using === 1 ? "fits the video" : using === total ? "fits every video" : `fits all ${using} videos`;
+	const option = (r: FontCheckFont["replacements"][number]) =>
+		`<option value="${escapeHtml(r.family)}"${normalize(r.family) === normalize(chosen) ? " selected" : ""}>Use ${escapeHtml(r.family)} (${
+			r.library ? `attached, +${size(r.library.size)}, ` : ""
+		}${r.files === using ? fitsAll : `fits ${r.files} of ${using} videos`})</option>`;
+	const group = (label: string, list: FontCheckFont["replacements"]) =>
+		list.length ? `<optgroup label="${escapeHtml(label)}">${list.map(option).join("")}</optgroup>` : "";
+	return `<select class="select-input" data-fontcheck-replace="${escapeHtml(font.key)}" ${queueing ? "disabled" : ""}>
+		<option value="">Keep it</option>
+		${group(
+			"Already in the videos, no extra size",
+			font.replacements.filter((r) => !r.library),
+		)}
+		${group(
+			"From the font library",
+			font.replacements.filter((r) => r.library),
+		)}
+	</select>`;
+}
+
+function familyRow(font: FontCheckFont): string {
+	const files = result?.files ?? [];
+	const using = files.filter((file) => file.fonts?.some((f) => f.key === font.key && f.tracks.length)).length;
+	const chosen = replacements.get(font.key);
+	const replacement = chosen ? font.replacements.find((r) => normalize(r.family) === normalize(chosen)) : undefined;
+	const where = font.files === files.length ? "every video" : plural(font.files, "video");
+	const usage = font.languages.length
+		? font.languages.map((l) => `${l.language} ${plural(l.lines, "line")}${l.files === font.files ? "" : ` in ${plural(l.files, "video")}`}`).join(", ")
+		: "No subtitle line uses it.";
+	const sample = font.samples.slice(0, 2).join("  /  ") || font.family;
+	const fix = font.rabbit
+		? '<small class="fontcheck-family-note">Made by Rabbit from the font group</small>'
+		: !font.lines
+			? '<small class="fontcheck-family-note">Unused, it can be removed above</small>'
+			: font.replacements.length
+				? replaceSelect(font, using)
+				: '<small class="fontcheck-family-note">No other font has every letter it draws</small>';
+	return `<div class="subfiles-font fontcheck-family${chosen ? " is-chosen" : ""}">
+		<span class="subfiles-font-name" title="${escapeHtml(font.family)}">${escapeHtml(font.family)}</span>
+		<span class="fontcheck-unused-size" title="${escapeHtml(`${size(font.size)} in ${where}`)}">${size(font.size)}</span>
+		<span class="fontcheck-fix">${fix}</span>
+		<span class="subfiles-font-used fontcheck-family-where">${escapeHtml(where)}</span>
+		<small class="fontcheck-family-usage">${escapeHtml(usage)}</small>
+		${previewHtml("Now", font.preview, sample)}
+		${replacement ? previewHtml(replacement.family, replacement.preview, sample) : ""}
+		${episodesHtml(font)}
+	</div>`;
+}
+
+function familiesHtml(): string {
+	const fonts = result?.fonts ?? [];
+	if (!fonts.length) return "";
+	return `<h3 class="fontcheck-section">Fonts in the videos</h3>
+		<p class="fontcheck-note">Every font attached to the videos, the largest first, with the subtitles that draw text in it. Each preview is text the subtitles draw in that font. Replacing a font draws all of its text in another font that has every letter it uses, then removes it from the videos, which remuxes them.</p>
+		<div class="subfiles-font-list">${fonts.map(familyRow).join("")}</div>`;
+}
+
 function renderResults(): void {
 	const container = byId("fontcheck-results");
 	if (!result) {
@@ -335,6 +474,8 @@ function renderResults(): void {
 		parts.push({ text: `${plural(fonts, "font")} lack${fonts === 1 ? "s" : ""} characters`, className: "has-outliers" });
 	}
 	if (unused.length) parts.push({ text: `${plural(unused.length, "unused font")}, ${size(unused.reduce((sum, family) => sum + family.size, 0))}` });
+	const fonts = result.fonts ?? [];
+	if (fonts.length) parts.push({ text: `${plural(fonts.length, "font")} attached, ${size(fonts.reduce((sum, font) => sum + font.size, 0))}` });
 	if (unreadable.length) parts.push({ text: `${unreadable.length} could not be read` });
 	byId("fontcheck-summary").innerHTML = parts.map((part) => `<span class="${part.className ?? ""}">${escapeHtml(part.text)}</span>`).join("");
 	const { unreachable } = reach();
@@ -359,9 +500,11 @@ function renderResults(): void {
 	}
 	${gapsHtml()}
 	${unusedHtml()}
+	${familiesHtml()}
 	${unreachable ? `<div class="repair-pair-warning">${plural(unreachable, "video")} lack${unreachable === 1 ? "s" : ""} the font chosen for a fix, so ${unreachable === 1 ? "it stays" : "they stay"} as ${unreachable === 1 ? "it is" : "they are"} for that font.</div>` : ""}
 	${unreadable.length ? `<details class="fontcheck-unreadable"><summary>${plural(unreadable.length, "video")} could not be read</summary><ul>${unreadable.map((file) => `<li><strong>${escapeHtml(file.fileName)}</strong> ${escapeHtml(file.error)}</li>`).join("")}</ul></details>` : ""}`;
 	renderQueueButton();
+	loadPreviews();
 }
 
 function renderQueueButton(): void {
@@ -425,6 +568,8 @@ function reset(): void {
 	fixes.clear();
 	gapFixes.clear();
 	removals.clear();
+	replacements.clear();
+	openEpisodes.clear();
 }
 
 export function openFontCheck(): void {
@@ -525,6 +670,10 @@ export function handleFontCheckChange(event: Event): void {
 		if (target.checked) removals.add(target.dataset.fontcheckRemove);
 		else removals.delete(target.dataset.fontcheckRemove);
 		renderResults();
+	} else if (target instanceof HTMLSelectElement && target.dataset.fontcheckReplace !== undefined) {
+		if (target.value) replacements.set(target.dataset.fontcheckReplace, target.value);
+		else replacements.delete(target.dataset.fontcheckReplace);
+		renderResults();
 	} else if (target instanceof HTMLSelectElement && target.dataset.fontcheckGap !== undefined) {
 		if (target.value) gapFixes.set(target.dataset.fontcheckGap, target.value);
 		else gapFixes.delete(target.dataset.fontcheckGap);
@@ -544,6 +693,14 @@ export function handleFontCheckChange(event: Event): void {
 }
 
 export function handleFontCheckClick(event: MouseEvent): void {
+	// The list of videos stays open when the results are drawn again.
+	const episodes = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-fontcheck-episodes]") : null;
+	if (episodes) {
+		const key = episodes.dataset.fontcheckEpisodes!;
+		if (openEpisodes.has(key)) openEpisodes.delete(key);
+		else openEpisodes.add(key);
+		return;
+	}
 	const removeAll = event.target instanceof Element ? event.target.closest("[data-fontcheck-remove-all]") : null;
 	if (removeAll && !queueing && result) {
 		const unused = result.unused ?? [];
@@ -575,6 +732,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		library: chosen.flatMap(([key, fix]) => (fix.kind === "library" ? [{ key, family: fix.family }] : [])),
 		fallbacks: [...gapFixes].map(([key, to]) => ({ key, to })),
 		remove: [...removals],
+		replace: [...replacements].map(([key, to]) => ({ key, to })),
 		replaceTarget: (byId("fontcheck-save-mode") as HTMLSelectElement).value === "existing",
 	};
 	// An upload a mapping points at travels with it.
@@ -597,6 +755,7 @@ export async function queueFontCheckFixes(): Promise<void> {
 		uploads.clear();
 		gapFixes.clear();
 		removals.clear();
+		replacements.clear();
 		void update().catch(() => {});
 	} catch (error) {
 		setError(errorMessage(error));

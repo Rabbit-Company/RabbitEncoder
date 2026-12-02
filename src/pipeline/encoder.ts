@@ -70,7 +70,8 @@ import { DEFAULT_STYLE_APPEARANCE } from "../subtitles/subtitle-style";
 import { runTranslateStep, orderOutputSubtitles, describeAddedSubtitles, type TranslatedTrack } from "../translate/translate-step";
 import { subtitleDownloadEnabled } from "../subsearch/auto";
 import { ocrEnabled } from "../ocr/ocr";
-import { finishAddedTracks } from "../subtitles/added-tracks";
+import { finishAddedTracks, readKeptFonts, type KeptFont } from "../subtitles/added-tracks";
+import { readInputFonts } from "./repair-fonts";
 import { seriesNotesDir } from "../translate/series-notes";
 import { finalizeOutput, fitFilename, formatTransferDetail, moveFileWithProgress, stageFileWithProgress } from "./output";
 import { computeDisplayDimensions, isPlausibleDar, resolveSourceSar } from "../video/aspect";
@@ -2249,7 +2250,20 @@ export async function encodeJob(
 		const finishTranslatedTracks = async (): Promise<void> => {
 			if (skipSubtitleProcessing) return;
 
-			for (const face of await finishAddedTracks(translatedTracks, job.settings, tempDir, applyAxes)) resolvedFaces.set(face.path, face);
+			// The source fonts the output keeps can draw text the translation gives a font that lacks it.
+			let keptFonts: KeptFont[] = [];
+			if ((sourceExt === ".mkv" || sourceExt === ".mks") && translatedTracks.some((track) => track.format === "ass")) {
+				try {
+					const fonts = await readInputFonts(sourcePath, -1, join(tempDir, "kept_fonts"), stageSignal);
+					const kept = effectiveRemoveUnusedFonts ? fonts.filter((font) => font.names.some((name) => sourceAttachmentUsedFonts.has(name))) : fonts;
+					keptFonts = await readKeptFonts(kept, stageSignal);
+				} catch (err: any) {
+					Logger.warn(`[fonts] Could not read the source fonts for the added subtitles: ${err?.message ?? err}`);
+				}
+			}
+			const finished = await finishAddedTracks(translatedTracks, job.settings, tempDir, applyAxes, keptFonts, stageSignal);
+			for (const face of finished.faces) resolvedFaces.set(face.path, face);
+			for (const name of finished.keptNames) sourceAttachmentUsedFonts.add(name);
 			checkCancelled();
 
 			if (job.settings.compressSubtitles && translatedTracks.length > 0) {

@@ -6351,6 +6351,109 @@ a.btn {
 	font-size: 0.72rem;
 }
 
+#fontcheck-results .subfiles-font.fontcheck-family {
+	grid-template-columns: minmax(150px, 1fr) 80px minmax(200px, 1.3fr) 90px;
+	row-gap: 6px;
+}
+
+#fontcheck-results .subfiles-font.fontcheck-family.is-chosen {
+	border-color: rgba(240, 168, 48, 0.35);
+}
+
+.fontcheck-family-where {
+	grid-column: 4;
+	grid-row: 1;
+	text-align: right;
+	white-space: nowrap;
+}
+
+#fontcheck-results .subfiles-font small.fontcheck-family-note {
+	grid-column: auto;
+}
+
+#fontcheck-results .subfiles-font small.fontcheck-family-usage {
+	grid-column: 1 / -1;
+	color: var(--text-1);
+	overflow-wrap: anywhere;
+}
+
+.fontcheck-preview {
+	display: grid;
+	grid-column: 1 / -1;
+	grid-template-columns: minmax(80px, 140px) 1fr;
+	align-items: baseline;
+	gap: 10px;
+	min-width: 0;
+}
+
+.fontcheck-preview-label {
+	overflow: hidden;
+	color: var(--text-2);
+	font-size: 0.66rem;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.fontcheck-preview-text {
+	overflow: hidden;
+	color: var(--text-0);
+	font-size: 1.15rem;
+	line-height: 1.35;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.fontcheck-episodes {
+	grid-column: 1 / -1;
+	color: var(--text-2);
+	font-size: 0.7rem;
+}
+
+.fontcheck-episodes summary {
+	cursor: pointer;
+}
+
+.fontcheck-episodes ul {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	margin: 6px 0 0;
+	padding: 0;
+	list-style: none;
+}
+
+.fontcheck-episodes li {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) 70px minmax(0, 1fr);
+	gap: 10px;
+	color: var(--text-1);
+}
+
+.fontcheck-episode-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.fontcheck-episode-size {
+	color: var(--text-2);
+	font-family: var(--font-mono);
+	text-align: right;
+}
+
+@media (max-width: 760px) {
+	.fontcheck-family-where {
+		grid-column: auto;
+		grid-row: auto;
+		text-align: left;
+	}
+	.fontcheck-preview,
+	.fontcheck-episodes li {
+		grid-template-columns: 1fr;
+		gap: 2px;
+	}
+}
+
 .fontcheck-unreadable {
 	margin-top: 10px;
 	font-size: 0.72rem;

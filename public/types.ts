@@ -1590,6 +1590,8 @@ export interface FontCheckFile {
 	gaps?: FontCheckFileGap[];
 	/** Font families it carries that no subtitle line draws text in, with their attachments. */
 	unused?: FontCheckFileUnused[];
+	/** Every font family it carries, with the text its subtitles draw in it. */
+	fonts?: FontCheckFileFont[];
 	/** Why its subtitles could not be read. */
 	error?: string;
 }
@@ -1601,6 +1603,46 @@ export interface FontCheckFileUnused {
 	attachments: { id: number; fileName: string }[];
 	/** Bytes the attachments take. */
 	size: number;
+}
+
+/** A font family one video carries, and the text its subtitles draw in it. */
+export interface FontCheckFileFont {
+	/** Normalized family. */
+	key: string;
+	family: string;
+	attachments: { id: number; fileName: string }[];
+	/** Bytes the attachments take. */
+	size: number;
+	/** A face Rabbit made from the font group. */
+	rabbit?: true;
+	/** The names the subtitles call it by, as they write them. */
+	names: string[];
+	/** Subtitle tracks that draw text in it, with how many lines each. */
+	tracks: { id: number; lines: number }[];
+	/** Characters drawn in it. */
+	chars: string;
+	/** Families that draw every one of them: ones the video carries, and library ones it does not. */
+	fits: { family: string; library?: true }[];
+}
+
+/** A font family the videos carry, with the subtitles that draw text in it. */
+export interface FontCheckFont {
+	key: string;
+	family: string;
+	/** Videos that carry it. */
+	files: number;
+	/** Bytes it takes in all of them. */
+	size: number;
+	rabbit?: true;
+	/** Lines drawn in it, by the language of their tracks. */
+	languages: { language: string; files: number; lines: number }[];
+	lines: number;
+	/** Text drawn in it, to preview it with. */
+	samples: string[];
+	/** Id of a copy to preview it with. */
+	preview?: string;
+	/** Families to draw its text in instead, with the videos each fits, the one fitting most first. */
+	replacements: { family: string; files: number; library?: { size: number }; preview?: string }[];
 }
 
 /** A font family some videos carry that none of their subtitle lines draw text in. */
@@ -1685,6 +1727,7 @@ export interface FontCheckResult {
 	missing: FontCheckMissing[];
 	gaps?: FontCheckGap[];
 	unused?: FontCheckUnused[];
+	fonts?: FontCheckFont[];
 	families: { family: string; files: number }[];
 }
 
@@ -1707,5 +1750,7 @@ export interface FontCheckJobRequest {
 	fallbacks?: { key: string; to: string }[];
 	/** Families no subtitle line uses to remove, by key. */
 	remove?: string[];
+	/** Families to draw all their text in another family instead, then remove, by key. */
+	replace?: { key: string; to: string }[];
 	replaceTarget: boolean;
 }

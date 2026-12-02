@@ -1,11 +1,11 @@
-import { mkdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync, rmSync } from "fs";
 import { randomUUID } from "crypto";
-import { dirname, join } from "path";
+import { dirname, extname, join } from "path";
 import type { Web } from "@rabbit-company/web";
 import type { AppConfig, FontCheckJobRequest, FontCheckProgress, SubtitleFileFontSource } from "../core/types";
 import { Logger } from "../core/logger";
 import { CancelledError } from "../core/process";
-import { buildFontCheckPlans, checkFolderFonts, RESTORE, type FontCheckUpload } from "../pipeline/font-check";
+import { buildFontCheckPlans, checkFolderFonts, RESTORE, type FontCheckUpload, type FontPreviews } from "../pipeline/font-check";
 import { fontRegistry } from "../fonts/fonts";
 import { readFontSource } from "../pipeline/subtitle-files";
 import { normalizeFontName } from "../subtitles/ass-classifier";
@@ -20,19 +20,24 @@ const MAX_SCANS = 10;
 interface Scan extends FontCheckProgress {
 	controller: AbortController;
 	startedAt: number;
+	previews: FontPreviews;
 }
 
 const scans = new Map<string, Scan>();
 
+function drop(scan: Scan): void {
+	scan.controller.abort();
+	scans.delete(scan.id);
+	rmSync(scan.previews.dir, { recursive: true, force: true });
+}
+
 function prune(): void {
 	const now = Date.now();
-	for (const [id, scan] of scans) if (now - scan.startedAt > TTL_MS) scans.delete(id);
-	while (scans.size >= MAX_SCANS) {
-		const oldest = [...scans.values()].sort((a, b) => a.startedAt - b.startedAt)[0]!;
-		oldest.controller.abort();
-		scans.delete(oldest.id);
-	}
+	for (const scan of [...scans.values()]) if (now - scan.startedAt > TTL_MS) drop(scan);
+	while (scans.size >= MAX_SCANS) drop([...scans.values()].sort((a, b) => a.startedAt - b.startedAt)[0]!);
 }
+
+const FONT_TYPES: Record<string, string> = { ".otf": "font/otf", ".otc": "font/collection", ".ttc": "font/collection" };
 
 const MAX_VIDEOS = 2000;
 
@@ -43,7 +48,7 @@ function commonFolder(paths: string[]): string {
 	return folder;
 }
 
-const view = ({ controller, startedAt, ...progress }: Scan): FontCheckProgress => progress;
+const view = ({ controller, startedAt, previews, ...progress }: Scan): FontCheckProgress => progress;
 
 export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 	/** Starts reading the subtitles of every MKV in a folder, or of chosen videos, for fonts they use but do not carry. */
@@ -63,7 +68,9 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 			}
 			prune();
 			const id = randomUUID();
-			const scan: Scan = { id, done: 0, total: paths.length, current: "", controller: new AbortController(), startedAt: Date.now() };
+			const previews: FontPreviews = { dir: join(config.tempDir, "font-check-previews", id), files: new Map() };
+			mkdirSync(previews.dir, { recursive: true });
+			const scan: Scan = { id, done: 0, total: paths.length, current: "", controller: new AbortController(), startedAt: Date.now(), previews };
 			scans.set(id, scan);
 			const tempDir = join(config.tempDir, `font-check-${id}`);
 			mkdirSync(tempDir, { recursive: true });
@@ -74,6 +81,7 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 				(done, current) => Object.assign(scan, { done, current }),
 				scan.controller.signal,
 				config.defaults.fontGroup,
+				previews,
 			)
 				.then((result) => (scan.result = result))
 				.catch((error) => {
@@ -95,9 +103,17 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 
 	app.delete("/api/font-check/scan/:id", (c) => {
 		const scan = scans.get(c.params.id!);
-		scan?.controller.abort();
-		scans.delete(c.params.id!);
+		if (scan) drop(scan);
 		return c.json({ ok: true });
+	});
+
+	/** A font of the check, to draw text in it: a copy of one the videos carry, or a face of the font library. */
+	app.get("/api/font-check/scan/:id/font/:preview", (c) => {
+		const path = scans.get(c.params.id!)?.previews.files.get(c.params.preview!);
+		if (!path || !existsSync(path)) return c.json({ error: "Font not found" }, 404);
+		return new Response(Bun.file(path), {
+			headers: { "Content-Type": FONT_TYPES[extname(path).toLowerCase()] ?? "font/ttf", "Cache-Control": "private, max-age=3600" },
+		});
 	});
 
 	/** One repair per video a fix reaches: uploaded fonts attached, mapped fonts pointed at fonts the video carries. */
@@ -153,9 +169,24 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 				if (typeof key !== "string" || !unusedKeys.has(key)) throw new Error("A font to remove is not one the check found unused");
 				return key;
 			});
-			if (!uploads.length && !maps.length && !library.length && !fallbacks.length && !remove.length) throw new Error("Choose a fix for at least one font");
+			if (raw.replace !== undefined && (!Array.isArray(raw.replace) || raw.replace.length > 300)) throw new Error("Invalid fonts to replace");
+			const fonts = new Map((result.fonts ?? []).map((font) => [font.key, font]));
+			const replace = (raw.replace ?? []).map((entry) => {
+				const font = typeof entry?.key === "string" ? fonts.get(entry.key) : undefined;
+				const to = typeof entry?.to === "string" ? entry.to.trim() : "";
+				if (!font || font.rabbit || !font.replacements.some((r) => normalizeFontName(r.family) === normalizeFontName(to)))
+					throw new Error("Invalid font replacement");
+				return { key: font.key, to };
+			});
+			if (!uploads.length && !maps.length && !library.length && !fallbacks.length && !remove.length && !replace.length)
+				throw new Error("Choose a fix for at least one font");
 			const wanted = new Set(
-				[...library.map((l) => l.family), ...maps.map((m) => m.to), ...fallbacks.filter((f) => f.to !== RESTORE).map((f) => f.to)].map(normalizeFontName),
+				[
+					...library.map((l) => l.family),
+					...maps.map((m) => m.to),
+					...fallbacks.filter((f) => f.to !== RESTORE).map((f) => f.to),
+					...replace.map((r) => r.to),
+				].map(normalizeFontName),
 			);
 			const libraryFonts: SubtitleFileFontSource[] = faces
 				.filter((face) => wanted.has(normalizeFontName(face.family)))
@@ -164,7 +195,7 @@ export function registerFontCheckRoutes(app: Web, config: AppConfig): void {
 			workRoot = join(config.tempDir, "font-fix", randomUUID());
 			const { plans, unreachable } = buildFontCheckPlans(
 				result,
-				{ maps, library, fallbacks, remove, replaceTarget: raw.replaceTarget !== false },
+				{ maps, library, fallbacks, remove, replace, replaceTarget: raw.replaceTarget !== false },
 				uploads,
 				workRoot,
 				libraryFonts,

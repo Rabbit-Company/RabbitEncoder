@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { applyFontFallbacks, findGlyphGaps, isInvisible, scriptLabel } from "../../src/subtitles/glyph-fallback";
+import { applyFontFallbacks, chooseFontFallbacks, findGlyphGaps, isInvisible, scriptLabel, type FallbackFamily } from "../../src/subtitles/glyph-fallback";
 
 const doc = (events: string[], newline = "\n") =>
 	[
@@ -94,5 +94,54 @@ describe("applyFontFallbacks", () => {
 		]);
 		expect(out.includes("\r\n") && !/[^\r]\n/.test(out)).toBe(true);
 		expect(applyFontFallbacks(doc(["Sign,,0,0,0,,Katsute"]), thai)).toBe(doc(["Sign,,0,0,0,,Katsute"]));
+	});
+});
+
+describe("chooseFontFallbacks", () => {
+	const CYRILLIC = new Set([...range(0x20, 0x40), ...range(0x410, 0x44f)]);
+	const SLOVENIAN = new Set([...range(0x20, 0x7e), 0x10c, 0x10d, 0x160, 0x161, 0x17d, 0x17e]);
+	const translated = (events: string[]) =>
+		[
+			"[V4+ Styles]",
+			"Format: Name, Fontname, Bold, Italic",
+			"Style: Default,Open Sans,0,0",
+			"Style: Sign,President Cyr,0,0",
+			"",
+			"[Events]",
+			"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+			...events.map((e) => `Dialogue: 0,0:00:00.00,0:00:01.00,${e}`),
+		].join("\n");
+	const face = (name: string, codepoints: Set<number>) => ({ names: [name], bold: false, italic: false, codepoints });
+	const families: FallbackFamily[] = [
+		{ family: "Noto Sans", faces: [face("noto sans", SLOVENIAN)] },
+		{ family: "Odd Sign", faces: [face("odd sign", SLOVENIAN)] },
+		{ family: "Open Sans", faces: [face("open sans", SLOVENIAN)] },
+		{ family: "President Cyr", faces: [face("president cyr", CYRILLIC)] },
+	];
+	const coverageOf = (font: string) => families.find((f) => f.faces[0]!.names.includes(font))?.faces[0]!.codepoints;
+
+	it("draws a sign a Cyrillic font cannot in the font the track already reads in", () => {
+		const text = translated(["Default,,0,0,0,,Očitno ne razumeš", "Sign,,0,0,0,,{\\pos(1,1)}SEM NE HODIM, VŠEČ 12"]);
+		const { chosen, unfixed } = chooseFontFallbacks(text, coverageOf, families);
+		expect(unfixed).toHaveLength(0);
+		expect(chosen.map((c) => [c.gap.name, c.family.family])).toEqual([["President Cyr", "Open Sans"]]);
+		const fixed = applyFontFallbacks(
+			text,
+			chosen.map((c) => c.rule),
+		);
+		expect(events(fixed)[1]).toBe("Dialogue: 0,0:00:00.00,0:00:01.00,Sign,,0,0,0,,{\\pos(1,1)\\fnOpen Sans}SEM NE HODIM, VŠEČ 12");
+	});
+
+	it("takes the first family given when none draws text in the track yet", () => {
+		const text = translated(["Sign,,0,0,0,,ČUDNO"]);
+		const { chosen } = chooseFontFallbacks(text, coverageOf, families);
+		expect(chosen.map((c) => c.family.family)).toEqual(["Noto Sans"]);
+	});
+
+	it("leaves a gap no family can draw whole", () => {
+		const text = translated(["Sign,,0,0,0,,ČUDNO ก"]);
+		const { chosen, unfixed } = chooseFontFallbacks(text, coverageOf, families);
+		expect(chosen.map((c) => c.gap.script)).toEqual(["Latin"]);
+		expect(unfixed.map((g) => g.script)).toEqual(["Thai"]);
 	});
 });

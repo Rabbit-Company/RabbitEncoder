@@ -4,17 +4,21 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { getDefaultJobSettings } from "../../src/core/config";
 import { run } from "../../src/core/process";
-import type { AppConfig, FontCheckFile, FontCheckFileGap, Job, RepairAuditTrack } from "../../src/core/types";
+import type { AppConfig, FontCheckFile, FontCheckFileFont, FontCheckFileGap, Job, RepairAuditTrack } from "../../src/core/types";
 import {
 	buildFontCheckPlans,
 	checkFolderFonts,
 	closestFamily,
+	fileFonts,
 	fileGaps,
 	fontKind,
 	RESTORE,
 	unusedFamilies,
 	summarizeFontCheck,
+	usageByName,
 	type CarriedFace,
+	type FontDetail,
+	type FontPreviews,
 	type FontCheckUpload,
 } from "../../src/pipeline/font-check";
 import type { GlyphGap } from "../../src/subtitles/glyph-fallback";
@@ -644,6 +648,108 @@ Dialogue: 0,0:00:00.50,0:00:01.50,Default,,0,0,0,,Hello
 	90_000,
 );
 
+(hasTools ? test : test.skip)(
+	"replaces a font only one language uses with one the video carries, then removes it",
+	async () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-replace-e2e-"));
+		const command = async (args: string[]) => {
+			const result = await run(args, { cwd: root });
+			if (result.code !== 0 && !(args[0] === "mkvmerge" && result.code === 1)) throw new Error(result.stderr || result.stdout);
+		};
+		const ass = (style: string, text: string) => `[Script Info]
+ScriptType: v4.00+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: Sign,${style},20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,8,10,10,10,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.50,0:00:01.50,Default,,0,0,0,,Hello
+Dialogue: 0,0:00:00.50,0:00:01.50,Sign,,0,0,0,,${text}
+`;
+		try {
+			const folder = join(root, "Season 01");
+			mkdirSync(folder);
+			await command(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=10:d=2", "-c:v", "libx264", "-preset", "ultrafast", "plain.mkv"]);
+			writeFileSync(join(root, "en.ass"), ass("Liberation Sans", "Sign"));
+			writeFileSync(join(root, "tr.ass"), ass("Liberation Mono", "{\\pos(10,10)}Şehir"));
+			const path = join(folder, "Show - S01E01.mkv");
+			await command([
+				"mkvmerge",
+				"-q",
+				"-o",
+				path,
+				"plain.mkv",
+				"--language",
+				"0:eng",
+				"en.ass",
+				"--language",
+				"0:tur",
+				"tr.ass",
+				"--attachment-mime-type",
+				"font/ttf",
+				"--attach-file",
+				LIBERATION,
+				"--attachment-mime-type",
+				"font/ttf",
+				"--attach-file",
+				LIBERATION_MONO,
+			]);
+			const previews: FontPreviews = { dir: join(root, "previews"), files: new Map() };
+			mkdirSync(previews.dir);
+			const result = await checkFolderFonts(folder, [path], join(root, "scan"), () => {}, undefined, undefined, previews);
+			const mono = result.fonts!.find((f) => f.family === "Liberation Mono")!;
+			expect(mono.languages).toEqual([{ language: "tr", files: 1, lines: 1 }]);
+			expect(mono.samples).toEqual(["Şehir"]);
+			expect(mono.replacements.map((r) => r.family)).toContain("Liberation Sans");
+			expect(existsSync(previews.files.get(mono.preview!)!)).toBe(true);
+
+			const { plans } = buildFontCheckPlans(
+				result,
+				{ maps: [], replace: [{ key: "liberation mono", to: "Liberation Sans" }], replaceTarget: true },
+				[],
+				join(root, "work"),
+			);
+			expect(plans).toHaveLength(1);
+			const config = { tempDir: join(root, "tmp") } as AppConfig;
+			mkdirSync(config.tempDir, { recursive: true });
+			const job = {
+				id: "replace",
+				kind: "repair",
+				filename: "x",
+				inputPath: path,
+				relativePath: "",
+				status: "queued",
+				progress: 0,
+				queueOrder: 1,
+				currentStage: "",
+				steps: [],
+				settings: getDefaultJobSettings(),
+				replaceSource: false,
+				repairPlan: plans[0]!,
+			} as Job;
+			await runRepairJob(job, config, (partial) => Object.assign(job, partial));
+			expect(job.error).toBeUndefined();
+			expect(job.status).toBe("done");
+			expect(((await identifyMatroska(path)).attachments ?? []).map((a) => a.file_name)).toEqual(["LiberationSans-Regular.ttf"]);
+			const again = await checkFolderFonts(folder, [path], join(root, "scan2"), () => {});
+			expect(again.missing).toEqual([]);
+			expect(again.fonts!.map((f) => [f.family, f.languages.map((l) => [l.language, l.lines])])).toEqual([
+				[
+					"Liberation Sans",
+					[
+						["en", 2],
+						["tr", 2],
+					],
+				],
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	90_000,
+);
+
 describe("closest carried font", () => {
 	const carried = [
 		{ family: "Open Sans", files: 12 },
@@ -673,5 +779,204 @@ describe("closest carried font", () => {
 		expect(closestFamily("Verdana", carried)).toBe("Open Sans");
 		expect(closestFamily("Wingdings", carried)).toBe("Open Sans");
 		expect(closestFamily("Open Sans", [{ family: "Open Sans", files: 1 }])).toBeUndefined();
+	});
+});
+
+describe("fonts in the videos", () => {
+	const cps = (text: string) => new Set([...text].map((ch) => ch.codePointAt(0)!));
+	const LATIN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ ";
+	const TURKISH = `${LATIN}şğıİçöüŞĞÇÖÜ`;
+	const ass = (events: string[]) =>
+		[
+			"[V4+ Styles]",
+			"Format: Name, Fontname, Bold, Italic",
+			"Style: Default,Gandhi Sans,0,0",
+			"Style: Sign,Big Brush,0,0",
+			"[Events]",
+			"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+			...events.map((e) => `Dialogue: 0,0:00:00.00,0:00:01.00,${e}`),
+		].join("\n");
+
+	test("counts the lines each track draws in each family, and the families that draw all of its text too", () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-fonts-"));
+		try {
+			const font = (id: number, fileName: string, family: string, names: string[], bytes: number, hash: string) => {
+				const path = join(root, fileName);
+				writeFileSync(path, "x".repeat(bytes));
+				return { id, fileName, family, names, path, hash };
+			};
+			const fonts = [
+				font(1, "gandhi.ttf", "Gandhi Sans", ["gandhi sans"], 100, "a".repeat(64)),
+				font(2, "brush.ttf", "Big Brush", ["big brush", "bigbrush-regular"], 5000, "b".repeat(64)),
+				font(3, "brush-copy.ttf", "Big Brush", ["big brush"], 10, "b".repeat(64)),
+				font(4, "spare.ttf", "Spare", ["spare"], 50, "c".repeat(64)),
+			];
+			const face = (family: string, names: string[], text: string, path?: string): CarriedFace => ({
+				family,
+				names,
+				bold: false,
+				italic: false,
+				codepoints: cps(text),
+				full: cps(text),
+				...(path ? { path } : {}),
+			});
+			const faces = [
+				face("Gandhi Sans", ["gandhi sans"], TURKISH, fonts[0]!.path),
+				face("Big Brush", ["big brush", "bigbrush-regular"], TURKISH, fonts[1]!.path),
+				face("Spare", ["spare"], LATIN),
+			];
+			const texts = new Map([
+				[2, ass(["Default,,0,0,0,,Hello there", "Default,,0,0,0,,Again"])],
+				[3, ass(["Sign,,0,0,0,,{\\pos(1,1)}Şehir", "Default,,0,0,0,,Merhaba {\\fnBigBrush-Regular}dünya", "Sign,,0,0,0,,{\\p1}m 0 0 l 1 1"])],
+			]);
+			// The Thai face has Latin too, but it is made for Thai.
+			const library = [
+				{ family: "Noto Sans", faces: [face("Noto Sans", ["noto sans"], TURKISH)], library: { size: 600, keys: ["latin"] } },
+				{ family: "Noto Sans Thai", faces: [face("Noto Sans Thai", ["noto sans thai"], TURKISH)], library: { size: 200, keys: ["th"] } },
+			];
+			const details = new Map<string, FontDetail>();
+			const previews: FontPreviews = { dir: join(root, "previews"), files: new Map() };
+			mkdirSync(previews.dir);
+			const usage = usageByName(texts);
+			expect(usage.get("big brush")!.samples).toEqual(["Şehir"]);
+			const out = fileFonts(
+				fonts,
+				faces,
+				usage,
+				new Map([
+					["bigbrush-regular", "BigBrush-Regular"],
+					["big brush", "Big Brush"],
+				]),
+				library,
+				details,
+				previews,
+			);
+			const byKey = new Map(out.map((f) => [f.key, f]));
+			expect(byKey.get("gandhi sans")).toMatchObject({
+				size: 100,
+				tracks: [
+					{ id: 2, lines: 2 },
+					{ id: 3, lines: 1 },
+				],
+				// Spare has every letter of the dialogue, though not of the sign.
+				fits: [{ family: "Big Brush" }, { family: "Spare" }, { family: "Noto Sans", library: true }],
+			});
+			// The second face of Big Brush counts toward the family, and the drawing toward nothing.
+			const brush = byKey.get("big brush")!;
+			expect([brush.size, brush.attachments.length, brush.names, brush.tracks]).toEqual([5010, 2, ["Big Brush", "BigBrush-Regular"], [{ id: 3, lines: 2 }]]);
+			expect(brush.chars).toBe(
+				[...cps("Şehirdünya")]
+					.sort((a, b) => a - b)
+					.map((cp) => String.fromCodePoint(cp))
+					.join(""),
+			);
+			// Spare has no ş, so it cannot take Big Brush's text.
+			expect(brush.fits).toEqual([{ family: "Gandhi Sans" }, { family: "Noto Sans", library: true }]);
+			expect(byKey.get("spare")).toMatchObject({ tracks: [], chars: "", fits: [] });
+			// Copies with the same bytes share one preview.
+			expect(details.get("big brush")!.preview).toBe("b".repeat(32));
+			expect(previews.files.size).toBe(3);
+			expect(existsSync(previews.files.get("b".repeat(32))!)).toBe(true);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	const carried = (key: string, family: string, id: number, size: number, extra: Partial<FontCheckFileFont> = {}): FontCheckFileFont => ({
+		key,
+		family,
+		attachments: [{ id, fileName: `${key}.ttf` }],
+		size,
+		names: [family],
+		tracks: [],
+		chars: "",
+		fits: [],
+		...extra,
+	});
+	const brush = (id: number, tracks: { id: number; lines: number }[], fits: FontCheckFileFont["fits"]) =>
+		carried("big brush", "Big Brush", id, 4_000_000, { names: ["Big Brush", "BigBrush-Regular"], tracks, chars: "Şehir", fits });
+	const files: FontCheckFile[] = [
+		{
+			...file("E01.mkv", [], ["Big Brush", "Gandhi Sans", "Noto Sans"]),
+			tracks: [sub(2, "en"), sub(3, "tr")],
+			fonts: [
+				brush(5, [{ id: 3, lines: 4 }], [{ family: "Gandhi Sans" }, { family: "Noto Sans Display", library: true }]),
+				carried("gandhi sans", "Gandhi Sans", 6, 100, { tracks: [{ id: 2, lines: 300 }], chars: "Hi", fits: [{ family: "Big Brush" }] }),
+				carried("noto sans", "Noto Sans", 7, 500, { rabbit: true, tracks: [{ id: 3, lines: 280 }], chars: "Hi", fits: [{ family: "Gandhi Sans" }] }),
+			],
+		},
+		{
+			...file("E02.mkv", [], ["Big Brush"]),
+			tracks: [sub(2, "en"), sub(3, "tr")],
+			fonts: [brush(5, [{ id: 3, lines: 2 }], [{ family: "Noto Sans Display", library: true }])],
+		},
+		{ ...file("E03.mkv", [], ["Big Brush"]), tracks: [sub(2, "en")], fonts: [brush(9, [], [])] },
+	];
+
+	test("sums each family over the videos, the largest first, with its lines by language and what can replace it", () => {
+		const result = summarizeFontCheck("/show", files, new Map());
+		expect(result.fonts!.map((f) => [f.family, f.files, f.size, f.lines])).toEqual([
+			["Big Brush", 3, 12_000_000, 6],
+			["Noto Sans", 1, 500, 280],
+			["Gandhi Sans", 1, 100, 300],
+		]);
+		const [big] = result.fonts!;
+		expect(big!.languages).toEqual([{ language: "tr", files: 2, lines: 6 }]);
+		expect(big!.replacements).toEqual([
+			{ family: "Noto Sans Display", files: 2, library: { size: 0 } },
+			{ family: "Gandhi Sans", files: 1 },
+		]);
+		expect(result.fonts![1]!.rabbit).toBe(true);
+	});
+
+	test("points the text of a replaced family at the new one and removes it, where the new one fits", () => {
+		const root = mkdtempSync(join(tmpdir(), "rabbit-fontcheck-replace-"));
+		try {
+			const result = summarizeFontCheck("/show", files, new Map());
+			const { plans, unreachable } = buildFontCheckPlans(
+				result,
+				{
+					maps: [],
+					replace: [
+						{ key: "big brush", to: "Gandhi Sans" },
+						{ key: "noto sans", to: "Gandhi Sans" },
+					],
+					replaceTarget: true,
+				},
+				[],
+				join(root, "work"),
+			);
+			expect(plans.map((p) => [p.targetPath, p.fontFix!.maps, p.fontFix!.remove])).toEqual([
+				[
+					"/show/E01.mkv",
+					[
+						{ from: "Big Brush", to: "Gandhi Sans" },
+						{ from: "BigBrush-Regular", to: "Gandhi Sans" },
+					],
+					[{ id: 5, fileName: "big brush.ttf" }],
+				],
+				// A video that carries it unused only loses it.
+				["/show/E03.mkv", [], [{ id: 9, fileName: "big brush.ttf" }]],
+			]);
+			// E02 lacks Gandhi Sans, so its Big Brush stays, and Rabbit's own face is never replaced.
+			expect(unreachable).toEqual([{ fileName: "E02.mkv", font: "Big Brush", to: "Gandhi Sans" }]);
+
+			const libraryFont = join(root, "display.ttf");
+			writeFileSync(libraryFont, "x");
+			const withLibrary = buildFontCheckPlans(
+				result,
+				{ maps: [], replace: [{ key: "big brush", to: "Noto Sans Display" }], replaceTarget: true },
+				[],
+				join(root, "work"),
+				[{ path: libraryFont, fileName: "display.ttf", family: "Noto Sans Display", names: ["noto sans display"] }],
+			);
+			expect(withLibrary.plans.map((p) => [p.targetPath, p.fontFix!.maps.map((m) => m.to), p.fontFix!.attachments.map((a) => a.fileName)])).toEqual([
+				["/show/E01.mkv", ["Noto Sans Display", "Noto Sans Display"], ["display.ttf"]],
+				["/show/E02.mkv", ["Noto Sans Display", "Noto Sans Display"], ["display.ttf"]],
+				["/show/E03.mkv", [], []],
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });

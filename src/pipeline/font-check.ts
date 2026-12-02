@@ -1,13 +1,15 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "fs";
 import { basename, extname, join } from "path";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { mapPool } from "../core/concurrency";
 import { CancelledError, run } from "../core/process";
 import type {
 	FontCheckFallback,
 	FontCheckFile,
 	FontCheckFileGap,
+	FontCheckFileFont,
 	FontCheckFileUnused,
+	FontCheckFont,
 	FontCheckGap,
 	FontCheckJobRequest,
 	FontCheckMissing,
@@ -26,7 +28,8 @@ import { readFontCoverage } from "../fonts/glyph-coverage";
 import { faceCandidateKeys, type ScriptName } from "../fonts/script-detect";
 import { extractUsedFonts, normalizeFontName } from "../subtitles/ass-classifier";
 import { faceUsage } from "../subtitles/face-usage";
-import { applyFontFallbacks, findGlyphGaps, undrawnByLine, type GlyphGap } from "../subtitles/glyph-fallback";
+import { assDialogueLines, drawnText } from "../subtitles/ass-runs";
+import { applyFontFallbacks, findGlyphGaps, isInvisible, scriptLabel, undrawnByLine, type GlyphGap } from "../subtitles/glyph-fallback";
 import { auditTrack, identifyMatroska, sanitizeRepairPlan } from "./repair";
 import { readInputFonts, type InputFont } from "./repair-fonts";
 import { assFontSpellings, isWindowsFont } from "./subtitle-files";
@@ -40,10 +43,51 @@ export interface GapDetail {
 	samples: string[];
 }
 
+/** How a family reads across the folder: text drawn in it, and a copy to preview it with. */
+export interface FontDetail {
+	samples: string[];
+	preview?: string;
+}
+
 export interface CheckedFile {
 	file: FontCheckFile;
 	spellings: Map<string, string>;
 	details: Map<string, GapDetail>;
+	fontDetails?: Map<string, FontDetail>;
+}
+
+/** Copies of fonts a scan keeps to preview them with, by id, so a page can draw text in them. */
+export interface FontPreviews {
+	dir: string;
+	files: Map<string, string>;
+}
+
+/** Keeps a copy of a font to preview, once for every copy with the same bytes. */
+function keepPreview(previews: FontPreviews, path: string, hash: string): string {
+	const id = hash.slice(0, 32);
+	if (!previews.files.has(id)) {
+		const out = join(previews.dir, `${id}${extname(path).toLowerCase() || ".ttf"}`);
+		try {
+			copyFileSync(path, out);
+			previews.files.set(id, out);
+		} catch {
+			return "";
+		}
+	}
+	return id;
+}
+
+/** A face of the font library to preview a family with, served from where it is. */
+function libraryPreview(previews: FontPreviews, family: string): string | undefined {
+	const faces = fontRegistry
+		.list()
+		.flatMap((group) => group.faces)
+		.filter((face) => normalizeFontName(face.family) === normalizeFontName(family));
+	const face = faces.find((f) => !f.italic) ?? faces[0];
+	if (!face) return undefined;
+	const id = `lib${createHash("sha256").update(face.path).digest("hex").slice(0, 29)}`;
+	previews.files.set(id, face.path);
+	return id;
 }
 
 const codepoints = (text: string) => new Set([...text].map((ch) => ch.codePointAt(0)!));
@@ -58,6 +102,10 @@ export interface CarriedFace {
 	codepoints: Set<number>;
 	/** What it draws once Rabbit makes it again for the text: its source, for a face Rabbit made or cut down. */
 	full: Set<number>;
+	/** Rabbit made it from the font group. */
+	rabbit?: boolean;
+	/** The attached copy. */
+	path?: string;
 }
 
 /**
@@ -89,6 +137,8 @@ async function readCarriedFaces(fonts: InputFont[], fontGroup: string | undefine
 			italic: now.italic,
 			codepoints: now.codepoints,
 			full: full?.codepoints ?? now.codepoints,
+			...(recipe ? { rabbit: true } : {}),
+			path: font.path,
 		});
 	}
 	return faces;
@@ -266,6 +316,141 @@ export function unusedFamilies(
 	return [...families.values()].filter((f) => !f.used).map(({ used, ...family }) => family);
 }
 
+interface NameUsage {
+	/** Lines drawn in it, by track. */
+	tracks: Map<number, number>;
+	chars: Set<number>;
+	samples: string[];
+}
+
+const MAX_FONT_SAMPLES = 3;
+
+/** For every font name the subtitles draw text in, the lines of each track, the characters and some of the text. */
+export function usageByName(texts: ReadonlyMap<number, string>): Map<string, NameUsage> {
+	const usage = new Map<string, NameUsage>();
+	for (const [id, text] of texts) {
+		for (const line of assDialogueLines(text)) {
+			const drawn = new Map<string, string>();
+			for (const piece of line.pieces) {
+				if (piece.kind !== "text" || piece.drawing) continue;
+				const name = normalizeFontName(piece.font);
+				const raw = drawnText(piece.raw);
+				if (!name || ![...raw].some((ch) => !isInvisible(ch.codePointAt(0)!))) continue;
+				drawn.set(name, (drawn.get(name) ?? "") + raw);
+			}
+			for (const [name, raw] of drawn) {
+				let entry = usage.get(name);
+				if (!entry) usage.set(name, (entry = { tracks: new Map(), chars: new Set(), samples: [] }));
+				entry.tracks.set(id, (entry.tracks.get(id) ?? 0) + 1);
+				for (const ch of raw) {
+					const cp = ch.codePointAt(0)!;
+					if (!isInvisible(cp)) entry.chars.add(cp);
+				}
+				const sample = raw.replace(/\s+/g, " ").trim().slice(0, 80);
+				if (entry.samples.length < MAX_FONT_SAMPLES && !entry.samples.includes(sample)) entry.samples.push(sample);
+			}
+		}
+	}
+	return usage;
+}
+
+/** The keys of the library faces made for the scripts text is written in, as the font group picks them. */
+function scriptKeys(cps: Iterable<number>): Set<string> {
+	const scripts = new Set<ScriptName>();
+	for (const cp of cps) {
+		const label = scriptLabel(cp);
+		if (label === "CJK") for (const script of ["japanese", "chinese"] as const) scripts.add(script);
+		else if (SCRIPT_NAMES[label]) scripts.add(SCRIPT_NAMES[label]!);
+	}
+	if (!scripts.size) scripts.add("latin");
+	return new Set([...scripts].flatMap((script) => faceCandidateKeys(undefined, script)));
+}
+
+/**
+ * Every family a video carries, with the tracks that draw text in it and the
+ * families that draw all of that text too: other ones it carries, and library
+ * ones it does not. Samples of the text and a face to preview go to `details`.
+ */
+export function fileFonts(
+	fonts: readonly Pick<InputFont, "id" | "fileName" | "family" | "names" | "path" | "hash">[],
+	faces: readonly CarriedFace[],
+	usage: ReadonlyMap<string, NameUsage>,
+	spellings: ReadonlyMap<string, string>,
+	library: readonly CandidateFamily[] = [],
+	details?: Map<string, FontDetail>,
+	previews?: FontPreviews,
+): FontCheckFileFont[] {
+	const families = new Map<string, FontCheckFileFont & { nameSet: Set<string>; members: typeof fonts }>();
+	for (const font of fonts) {
+		const key = normalizeFontName(font.family);
+		let entry = families.get(key);
+		if (!entry)
+			families.set(
+				key,
+				(entry = { key, family: font.family, attachments: [], size: 0, names: [], tracks: [], chars: "", fits: [], nameSet: new Set(), members: [] }),
+			);
+		entry.attachments.push({ id: font.id, fileName: font.fileName });
+		entry.members = [...entry.members, font];
+		for (const name of font.names) entry.nameSet.add(name);
+		try {
+			entry.size += statSync(font.path).size;
+		} catch {
+			/* an unreadable copy adds nothing */
+		}
+	}
+	const coverage = new Map<string, Set<number>>();
+	for (const face of faces) {
+		const key = normalizeFontName(face.family);
+		const set = coverage.get(key) ?? new Set<number>();
+		for (const cp of face.full) set.add(cp);
+		coverage.set(key, set);
+	}
+	const fromLibrary = library.filter((family) => !families.has(normalizeFontName(family.family)));
+	const out: FontCheckFileFont[] = [];
+	for (const { nameSet, members, ...entry } of families.values()) {
+		if (faces.some((face) => face.rabbit && normalizeFontName(face.family) === entry.key)) entry.rabbit = true;
+		const tracks = new Map<number, number>();
+		const drawn = new Set<number>();
+		const samples: string[] = [];
+		for (const name of nameSet) {
+			const used = usage.get(name);
+			if (!used) continue;
+			entry.names.push(spellings.get(name) ?? name);
+			for (const [id, lines] of used.tracks) tracks.set(id, (tracks.get(id) ?? 0) + lines);
+			for (const cp of used.chars) drawn.add(cp);
+			for (const sample of used.samples) if (samples.length < MAX_FONT_SAMPLES && !samples.includes(sample)) samples.push(sample);
+		}
+		entry.tracks = [...tracks].map(([id, lines]) => ({ id, lines })).sort((a, b) => a.id - b.id);
+		entry.chars = chars(drawn);
+		if (drawn.size) {
+			const fits = (set: Set<number> | undefined) => !!set && [...drawn].every((cp) => set.has(cp));
+			for (const [key, set] of coverage) {
+				const family = families.get(key);
+				if (key !== entry.key && family && fits(set)) entry.fits.push({ family: family.family });
+			}
+			// A library face made for another script draws Latin too, but it is no font to read Latin in.
+			const keys = scriptKeys(drawn);
+			for (const family of fromLibrary) {
+				if (!(family.library?.keys ?? []).some((key) => keys.has(key.toLowerCase()))) continue;
+				if (fits(new Set(family.faces.flatMap((face) => [...face.full])))) entry.fits.push({ family: family.family, library: true });
+			}
+		}
+		if (details) {
+			const detail = details.get(entry.key) ?? { samples: [] };
+			for (const sample of samples) if (detail.samples.length < MAX_FONT_SAMPLES && !detail.samples.includes(sample)) detail.samples.push(sample);
+			if (!detail.preview && previews) {
+				const upright = faces.find((face) => normalizeFontName(face.family) === entry.key && !face.bold && !face.italic && face.path);
+				const member = members.find((font) => font.path === upright?.path) ?? members[0];
+				const id = member && keepPreview(previews, member.path, member.hash);
+				if (id) detail.preview = id;
+			}
+			details.set(entry.key, detail);
+		}
+		out.push(entry);
+	}
+	return out;
+}
+
 /** The fonts one video's ASS tracks use that it does not carry, and text the fonts it carries cannot draw, read from its whole subtitle text. */
 export async function checkFileFonts(
 	path: string,
@@ -273,12 +458,14 @@ export async function checkFileFonts(
 	signal?: AbortSignal,
 	fontGroup?: string,
 	library: readonly CandidateFamily[] = [],
+	previews?: FontPreviews,
 ): Promise<CheckedFile> {
 	const identified = await identifyMatroska(path, signal);
 	const tracks = (identified.tracks ?? []).filter((t) => t.type === "audio" || t.type === "subtitles");
 	const file: FontCheckFile = { path, fileName: basename(path), families: [], missing: [], tracks: tracks.map(auditTrack) };
 	const spellings = new Map<string, string>();
 	const details = new Map<string, GapDetail>();
+	const fontDetails = new Map<string, FontDetail>();
 	const ass = tracks.filter((t) => t.type === "subtitles" && isAssCodec(t.properties.codec_id));
 	// A video without ASS still has fonts to read when it carries some, as none of them is used.
 	const carriesFonts = (identified.attachments ?? []).some((a) => FONT_EXTS.has(extname(a.file_name).toLowerCase()));
@@ -324,7 +511,8 @@ export async function checkFileFonts(
 			file.gaps = read.gaps;
 			for (const [key, detail] of read.details) details.set(key, detail);
 		}
-		return { file, spellings, details };
+		if (fonts.length) file.fonts = fileFonts(fonts, faces, usageByName(texts), spellings, library, fontDetails, previews);
+		return { file, spellings, details, fontDetails };
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -339,16 +527,26 @@ export async function checkFolderFonts(
 	signal?: AbortSignal,
 	/** The font group Rabbit makes its faces from, to know its older faces by. */
 	fontGroup?: string,
+	previews?: FontPreviews,
 ): Promise<FontCheckResult> {
 	let done = 0;
 	const spellings = new Map<string, string>();
 	const details = new Map<string, GapDetail>();
+	const fontDetails = new Map<string, FontDetail>();
 	const library = await readLibraryFamilies(signal);
 	const files = await mapPool(paths, 2, async (path) => {
 		onProgress(done, basename(path));
 		let checked: FontCheckFile;
 		try {
-			const result = await checkFileFonts(path, tempDir, signal, fontGroup, library);
+			const result = await checkFileFonts(path, tempDir, signal, fontGroup, library, previews);
+			for (const [key, detail] of result.fontDetails ?? []) {
+				const seen = fontDetails.get(key);
+				if (!seen) fontDetails.set(key, detail);
+				else {
+					for (const sample of detail.samples) if (seen.samples.length < MAX_FONT_SAMPLES && !seen.samples.includes(sample)) seen.samples.push(sample);
+					seen.preview ??= detail.preview;
+				}
+			}
 			for (const [key, name] of result.spellings) if (!spellings.has(key)) spellings.set(key, name);
 			for (const [key, detail] of result.details) {
 				const seen = details.get(key);
@@ -363,7 +561,7 @@ export async function checkFolderFonts(
 		onProgress(++done, basename(path));
 		return checked;
 	});
-	return summarizeFontCheck(folder, files, spellings, details, library);
+	return summarizeFontCheck(folder, files, spellings, details, library, fontDetails, previews);
 }
 
 export function summarizeFontCheck(
@@ -372,6 +570,8 @@ export function summarizeFontCheck(
 	spellings: Map<string, string>,
 	details: Map<string, GapDetail> = new Map(),
 	library: readonly CandidateFamily[] = [],
+	fontDetails: Map<string, FontDetail> = new Map(),
+	previews?: FontPreviews,
 ): FontCheckResult {
 	const missing = new Map<string, FontCheckMissing>();
 	for (const file of files) {
@@ -394,8 +594,88 @@ export function summarizeFontCheck(
 		missing: [...missing.values()].sort((a, b) => b.files - a.files || a.name.localeCompare(b.name)),
 		...(files.some((file) => file.gaps?.length) ? { gaps: summarizeGaps(files, details, library) } : {}),
 		...(files.some((file) => file.unused?.length) ? { unused: summarizeUnused(files) } : {}),
+		...(files.some((file) => file.fonts?.length) ? { fonts: summarizeFonts(files, fontDetails, library, previews) } : {}),
 		families: carried,
 	};
+}
+
+/**
+ * Every family across the folder, the one taking the most space first, with
+ * the lines drawn in it by language and the families that could draw them
+ * instead. A family fits a video when it draws all its text there. The ones
+ * fitting the most videos come first, the ones the videos carry before
+ * library ones, then the smallest.
+ */
+function summarizeFonts(
+	files: FontCheckFile[],
+	details: Map<string, FontDetail>,
+	library: readonly CandidateFamily[],
+	previews?: FontPreviews,
+): FontCheckFont[] {
+	const sizeOf = new Map(library.map((family) => [normalizeFontName(family.family), family.library?.size ?? 0]));
+	const fonts = new Map<string, FontCheckFont & { languageFiles: Map<string, Set<string>> }>();
+	for (const file of files) {
+		for (const font of file.fonts ?? []) {
+			let entry = fonts.get(font.key);
+			if (!entry) {
+				const detail = details.get(font.key);
+				fonts.set(
+					font.key,
+					(entry = {
+						key: font.key,
+						family: font.family,
+						files: 0,
+						size: 0,
+						languages: [],
+						lines: 0,
+						samples: detail?.samples ?? [],
+						...(detail?.preview ? { preview: detail.preview } : {}),
+						replacements: [],
+						languageFiles: new Map(),
+					}),
+				);
+			}
+			entry.files++;
+			entry.size += font.size;
+			if (font.rabbit) entry.rabbit = true;
+			for (const track of font.tracks) {
+				const language = file.tracks.find((t) => t.id === track.id)?.language || "und";
+				let lang = entry.languages.find((l) => l.language === language);
+				if (!lang) entry.languages.push((lang = { language, files: 0, lines: 0 }));
+				lang.lines += track.lines;
+				entry.lines += track.lines;
+				const seen = entry.languageFiles.get(language) ?? new Set<string>();
+				seen.add(file.path);
+				entry.languageFiles.set(language, seen);
+				lang.files = seen.size;
+			}
+			for (const fit of font.fits) {
+				let replacement = entry.replacements.find((r) => normalizeFontName(r.family) === normalizeFontName(fit.family) && !!r.library === !!fit.library);
+				if (!replacement) {
+					const preview = fit.library ? previews && libraryPreview(previews, fit.family) : details.get(normalizeFontName(fit.family))?.preview;
+					entry.replacements.push(
+						(replacement = {
+							family: fit.family,
+							files: 0,
+							...(fit.library ? { library: { size: sizeOf.get(normalizeFontName(fit.family)) ?? 0 } } : {}),
+							...(preview ? { preview } : {}),
+						}),
+					);
+				}
+				replacement.files++;
+			}
+		}
+	}
+	return [...fonts.values()]
+		.map(({ languageFiles, ...font }) => ({
+			...font,
+			languages: font.languages.sort((a, b) => b.lines - a.lines || a.language.localeCompare(b.language)),
+			replacements: font.replacements.sort(
+				(a, b) =>
+					b.files - a.files || Number(!!a.library) - Number(!!b.library) || (a.library?.size ?? 0) - (b.library?.size ?? 0) || a.family.localeCompare(b.family),
+			),
+		}))
+		.sort((a, b) => b.size - a.size || a.family.localeCompare(b.family));
 }
 
 /** Each unused family across the folder, the one taking the most space first. */
@@ -605,7 +885,7 @@ function byFamily(fonts: SubtitleFileFontSource[]): Map<string, SubtitleFileFont
  */
 export function buildFontCheckPlans(
 	result: FontCheckResult,
-	request: Pick<FontCheckJobRequest, "maps" | "replaceTarget"> & Partial<Pick<FontCheckJobRequest, "library" | "fallbacks" | "remove">>,
+	request: Pick<FontCheckJobRequest, "maps" | "replaceTarget"> & Partial<Pick<FontCheckJobRequest, "library" | "fallbacks" | "remove" | "replace">>,
 	uploads: FontCheckUpload[],
 	workRoot: string,
 	library: SubtitleFileFontSource[] = [],
@@ -618,15 +898,41 @@ export function buildFontCheckPlans(
 	const unreachable: { fileName: string; font: string; to: string }[] = [];
 	const gapOf = new Map((result.gaps ?? []).map((g) => [g.key, g]));
 	for (const file of result.files) {
-		if (file.error || (!file.missing.length && !file.gaps?.length && !file.unused?.length)) continue;
+		if (file.error || (!file.missing.length && !file.gaps?.length && !file.unused?.length && !file.fonts?.length)) continue;
 		const attach = new Map<string, SubtitleFileFontSource>();
 		const maps: { from: string; to: string }[] = [];
 		const fallbacks: { from: string; to: string; chars: string; keep: string }[] = [];
 		let restore = false;
+		// A replaced family's text all goes to another font, so its gaps go with it.
+		const replacedNames = new Set<string>();
+		const replacedAttachments: { id: number; fileName: string }[] = [];
+		for (const font of file.fonts ?? []) {
+			const chosen = request.replace?.find((r) => r.key === font.key);
+			if (!chosen || font.rabbit) continue;
+			if (font.tracks.length) {
+				const target = normalizeFontName(chosen.to);
+				const fit = font.fits.find((f) => normalizeFontName(f.family) === target);
+				const brought = libraryByFamily.get(target);
+				let to: string;
+				if (fit && !fit.library) to = fit.family;
+				else if (fit && brought) {
+					to = brought[0]!.family;
+					for (const face of brought) attach.set(face.path, face);
+				} else {
+					unreachable.push({ fileName: file.fileName, font: font.family, to: chosen.to });
+					continue;
+				}
+				for (const name of font.names) {
+					maps.push({ from: name, to });
+					replacedNames.add(normalizeFontName(name));
+				}
+			}
+			replacedAttachments.push(...font.attachments);
+		}
 		for (const gap of file.gaps ?? []) {
 			const chosen = request.fallbacks?.find((f) => f.key === gap.key);
 			const folderGap = gapOf.get(gap.key);
-			if (!chosen || !folderGap) continue;
+			if (!chosen || !folderGap || replacedNames.has(gap.key.split("\n")[0]!)) continue;
 			if (chosen.to === RESTORE) {
 				if (gap.restorable) restore = true;
 				else unreachable.push({ fileName: file.fileName, font: folderGap.font, to: folderGap.font });
@@ -665,9 +971,14 @@ export function buildFontCheckPlans(
 		}
 		// A family another fix of the video points text at is in use after all.
 		const pointedAt = new Set([...maps, ...fallbacks].map((fix) => normalizeFontName(fix.to)));
-		const remove = (file.unused ?? [])
-			.filter((family) => request.remove?.includes(family.key) && !pointedAt.has(family.key))
-			.flatMap((family) => family.attachments);
+		const keptFor = (fileName: string) => {
+			const family = file.fonts?.find((font) => font.attachments.some((a) => a.fileName === fileName));
+			return !!family && pointedAt.has(family.key);
+		};
+		const remove = [
+			...(file.unused ?? []).filter((family) => request.remove?.includes(family.key) && !pointedAt.has(family.key)).flatMap((family) => family.attachments),
+			...replacedAttachments.filter((a) => !keptFor(a.fileName)),
+		].filter((a, i, all) => all.findIndex((b) => b.id === a.id) === i);
 		if (!maps.length && !attach.size && !fallbacks.length && !restore && !remove.length) continue;
 
 		const workDir = join(workRoot, randomUUID());
