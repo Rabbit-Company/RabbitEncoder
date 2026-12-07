@@ -5834,6 +5834,24 @@ a.btn {
 	padding: 4px 0;
 }
 
+.subocr-pair-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(220px, 42%);
+	align-items: center;
+	gap: 8px;
+}
+
+.subocr-pair-row .select-input {
+	width: 100%;
+	min-width: 0;
+}
+
+@media (max-width: 700px) {
+	.subocr-pair-row {
+		grid-template-columns: 1fr;
+	}
+}
+
 .repair-file-option {
 	margin-top: 4px;
 }

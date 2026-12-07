@@ -4,7 +4,7 @@ import type { AppConfig, Job, JobStep, SubtitleAddPlan, SubtitleAddTrack, Subtit
 import { Logger } from "../core/logger";
 import { CancelledError, humanSize, run } from "../core/process";
 import { buildSubtitleTrackName, detectSubtitleTrackType, sanitizeLanguageTag } from "../tracks/tracks";
-import { ocrPgsTrack, PGS_CODEC, pictureTrackFlagArgs, unreadPictureTracks } from "../ocr/ocr";
+import { isOcrPictureCodec, ocrPictureTrack, pictureTrackFlagArgs, unreadPictureTracks } from "../ocr/ocr";
 import { resolveTranslateLang } from "../translate/translate-languages";
 import { probeFile } from "./probe";
 import { fitDocumentTimingToVideo, fitTimingToVideo } from "../ocr/fit-timing";
@@ -68,14 +68,14 @@ async function readPictureTracks(
 	const streams = source === plan.targetPath ? (targetProbe.subtitleStreams ?? []) : ((await probeFile(source)).subtitleStreams ?? []);
 	const languages = new Set((request.languages ?? []).map((l) => resolveTranslateLang(l)?.code).filter(Boolean));
 	const chosen = request.streams
-		? streams.filter((s) => request.streams!.includes(s.index) && s.codec.toLowerCase() === PGS_CODEC)
+		? streams.filter((s) => request.streams!.includes(s.index) && isOcrPictureCodec(s.codec))
 		: unreadPictureTracks(streams, targetProbe.subtitleStreams ?? []).filter((s) => !languages.size || languages.has(resolveTranslateLang(s.language)?.code));
 	const texts: Array<{ stream: SubtitleStreamInfo; srt: string }> = [];
 	const warnings: string[] = [];
 	for (const [n, stream] of chosen.entries()) {
 		const label = `track ${stream.index} (${stream.language || "und"})`;
 		try {
-			const srt = await ocrPgsTrack({
+			const srt = await ocrPictureTrack({
 				inputPath: source,
 				stream,
 				tempDir,

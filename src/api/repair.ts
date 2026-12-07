@@ -45,7 +45,7 @@ import { addRepairJob, getAllJobs, getAppConfig, getJob } from "../queue/store";
 import type { SubtitleSortOptions } from "../tracks/tracks";
 import { browseFolder } from "../queue/library";
 
-/** File extension for a downloadable subtitle codec. VobSub is left out because it extracts to two files. */
+/** File extension for a downloadable subtitle codec. VobSub is packaged as an idx/sub ZIP below. */
 const SUBTITLE_EXTENSIONS: Record<string, string> = {
 	"S_TEXT/ASS": "ass",
 	"S_TEXT/SSA": "ssa",
@@ -247,18 +247,27 @@ export function registerRepairRoutes(app: Web, config: AppConfig): void {
 			const identified = await identifyMatroska(path, c.req.signal);
 			const track = (identified.tracks || []).find((t) => t.id === trackId && t.type === "subtitles");
 			if (!track) throw new Error(`Subtitle track ${trackId} not found`);
-			const extension = SUBTITLE_EXTENSIONS[track.properties.codec_id || ""];
+			const vobsub = track.properties.codec_id === "S_VOBSUB";
+			const extension = vobsub ? "zip" : SUBTITLE_EXTENSIONS[track.properties.codec_id || ""];
 			if (!extension) throw new Error(`Downloading ${track.properties.codec_id || track.codec} subtitles is not supported`);
 
 			mkdirSync(temp, { recursive: true });
-			const out = join(temp, `track.${extension}`);
-			const result = await run(["mkvextract", path, "tracks", `${trackId}:${out}`], { signal: c.req.signal });
-			if (result.code !== 0 || !existsSync(out)) throw new Error(`mkvextract failed: ${(result.stderr || result.stdout).slice(-500)}`);
+			const extracted = join(temp, `track.${vobsub ? "idx" : extension}`);
+			const result = await run(["mkvextract", path, "tracks", `${trackId}:${extracted}`], { signal: c.req.signal });
+			if (result.code !== 0 || !existsSync(extracted)) throw new Error(`mkvextract failed: ${(result.stderr || result.stdout).slice(-500)}`);
+			let out = extracted;
+			if (vobsub) {
+				const sub = join(temp, "track.sub");
+				if (!existsSync(sub)) throw new Error("mkvextract did not produce the VobSub .sub file");
+				out = join(temp, "track.zip");
+				const packed = await run(["7z", "a", "-tzip", "-mx=0", out, "track.idx", "track.sub"], { cwd: temp, signal: c.req.signal });
+				if (packed.code !== 0 || !existsSync(out)) throw new Error(`Could not package VobSub subtitles: ${(packed.stderr || packed.stdout).slice(-500)}`);
+			}
 			const data = readFileSync(out);
 			const name = trackDownloadName(path, trackId, track.properties.language_ietf || track.properties.language || "und", extension);
 			return new Response(data, {
 				headers: {
-					"Content-Type": extension === "sup" ? "application/octet-stream" : "text/plain; charset=utf-8",
+					"Content-Type": extension === "sup" ? "application/octet-stream" : extension === "zip" ? "application/zip" : "text/plain; charset=utf-8",
 					"Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
 				},
 			});

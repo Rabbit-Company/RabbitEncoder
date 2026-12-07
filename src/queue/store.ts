@@ -608,7 +608,7 @@ export function addSubtitleAddJob(plan: SubtitleAddPlan): Job {
 		queueOrder: ++orderCounter,
 		currentStage: describeSubtitleAddPlan(plan),
 		steps: [],
-		settings: structuredClone(appConfig.defaults),
+		settings: { ...structuredClone(appConfig.defaults), ...(plan.ocr?.convertToAss !== undefined ? { convertSrtToAss: plan.ocr.convertToAss } : {}) },
 		replaceSource: true,
 		subtitleAddPlan: plan,
 	};

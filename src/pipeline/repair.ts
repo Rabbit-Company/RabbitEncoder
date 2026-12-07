@@ -65,6 +65,7 @@ import {
 	type SourceTiming,
 } from "./repair-timing";
 import { alignReleaseFiles } from "../sync/release-align";
+import { canRetimeVobSub, retimeVobSubIndex } from "./vobsub-retime";
 import {
 	fontAttachment,
 	planSourceFonts,
@@ -1922,10 +1923,13 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 				Logger.info(
 					`[repair] Timing of ${basename(source.path)} against ${basename(plan.targetPath)}: ${described}, ${Math.round(alignment.coveredShare * 100)}% matched`,
 				);
-				// Picture tracks are copied as they are, which can shift and scale them but not follow cuts.
+				// VobSub indexes can follow target insertions and small lag changes; other picture tracks cannot.
 				if (timing && !mkvmergeSync(timing.map)) {
-					for (const trackPlan of plan.tracks.filter((track) => sourceIndexOf(track) === index && !isRabbitProcessable(findTrack(sourceIds[index]!, track))))
-						dropTrack(trackPlan, "picture subtitles cannot follow the scenes cut between the releases");
+					for (const trackPlan of plan.tracks.filter((track) => sourceIndexOf(track) === index && !isRabbitProcessable(findTrack(sourceIds[index]!, track)))) {
+						const codec = findTrack(sourceIds[index]!, trackPlan).properties.codec_id;
+						if (codec !== "S_VOBSUB" || !canRetimeVobSub(timing.map))
+							dropTrack(trackPlan, "picture subtitles cannot follow the scenes cut between the releases");
+					}
 				}
 				details.push(`${label}${timing ? `retiming by ${described}` : "already lines up"}`);
 			}
@@ -1997,6 +2001,17 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 			for (const trackPlan of plan.tracks.filter((track) => track.mode === "copy" && timingOf(track))) {
 				checkCancelled();
 				const track = findTrack(identifiedFor(trackPlan), trackPlan);
+				if (track.properties.codec_id === "S_VOBSUB") {
+					const name = repairTrackKey(trackPlan).replace(":", "_");
+					const out = join(tempDir, `${name}.retimed.idx`);
+					const extract = await run(["mkvextract", inputFor(trackPlan), "tracks", `${trackPlan.trackId}:${out}`], { signal });
+					checkCancelled();
+					if (extract.code !== 0 || !existsSync(out) || !existsSync(join(tempDir, `${name}.retimed.sub`)))
+						throw new Error(`Could not extract source VobSub track ${trackPlan.trackId}: ${(extract.stderr || extract.stdout).slice(-500)}`);
+					writeFileSync(out, retimeVobSubIndex(readFileSync(out, "utf-8"), timingOf(trackPlan)!.map, durationMs), "utf-8");
+					prepared.push({ plan: trackPlan, path: out });
+					continue;
+				}
 				if (!isRabbitProcessable(track)) continue;
 				const extension = extractedExtension(track);
 				const name = repairTrackKey(trackPlan).replace(":", "_");

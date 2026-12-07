@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { basename, join } from "path";
 import type { Web } from "@rabbit-company/web";
 import type { AppConfig, SubtitleOcrRequest } from "../core/types";
-import { cleanOcrText, ocrConfigured, ocrLlmOptions, ocrPrompt, PGS_CODEC, unreadPictureTracks } from "../ocr/ocr";
+import { cleanOcrText, isOcrPictureCodec, ocrConfigured, ocrLlmOptions, ocrPrompt, unreadPictureTracks } from "../ocr/ocr";
 import { OCR_SAMPLE_PNG, OCR_SAMPLE_TEXT } from "../ocr/sample";
 import { probeFile } from "../pipeline/probe";
 import { addSubtitleAddJob, getAppConfig } from "../queue/store";
@@ -63,8 +63,8 @@ export function registerOcrRoutes(app: Web, config: AppConfig): void {
 					title: s.title ?? "",
 					type: detectSubtitleTrackType(s),
 					forced: !!s.isForced,
-					picture: s.codec.toLowerCase() === PGS_CODEC,
-					hasText: s.codec.toLowerCase() === PGS_CODEC && !unread.has(s.index),
+					picture: isOcrPictureCodec(s.codec),
+					hasText: isOcrPictureCodec(s.codec) && !unread.has(s.index),
 				})),
 			});
 		} catch (error) {
@@ -74,18 +74,27 @@ export function registerOcrRoutes(app: Web, config: AppConfig): void {
 
 	app.post("/api/ocr/jobs", async (c) => {
 		try {
-			const body = (await c.req.json().catch(() => ({}))) as { path?: unknown; source?: unknown; streams?: unknown; removePictures?: unknown };
+			const body = (await c.req.json().catch(() => ({}))) as {
+				path?: unknown;
+				source?: unknown;
+				streams?: unknown;
+				removePictures?: unknown;
+				convertToAss?: unknown;
+			};
 			if (!ocrConfigured(getAppConfig().defaults)) throw new Error(NOT_CONFIGURED);
 			const path = resolveAllowedMkv(body.path, config, "Video");
 			const source = originalOf(body.source, path);
 			if (!Array.isArray(body.streams) || !body.streams.length || body.streams.some((s) => !Number.isInteger(s)))
 				throw new Error("Choose at least one picture subtitle track");
-			const pictures = new Set(
-				((await probeFile(source ?? path)).subtitleStreams ?? []).filter((s) => s.codec.toLowerCase() === PGS_CODEC).map((s) => s.index),
-			);
+			const pictures = new Set(((await probeFile(source ?? path)).subtitleStreams ?? []).filter((s) => isOcrPictureCodec(s.codec)).map((s) => s.index));
 			const streams = [...new Set(body.streams as number[])];
-			if (streams.some((s) => !pictures.has(s))) throw new Error("Only PGS picture subtitle tracks can be read");
-			const job = queueOcr(path, source ? { sourcePath: source, streams } : { streams, removePictures: body.removePictures === true }, config);
+			if (streams.some((s) => !pictures.has(s))) throw new Error("Only PGS or VobSub picture subtitle tracks can be read");
+			const convertToAss = typeof body.convertToAss === "boolean" ? body.convertToAss : undefined;
+			const job = queueOcr(
+				path,
+				source ? { sourcePath: source, streams, convertToAss } : { streams, removePictures: body.removePictures === true, convertToAss },
+				config,
+			);
 			return c.json({ jobId: job.id }, 201);
 		} catch (error) {
 			return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
@@ -117,9 +126,11 @@ export function registerOcrRoutes(app: Web, config: AppConfig): void {
 				recursive?: unknown;
 				languages?: unknown;
 				removePictures?: unknown;
+				convertToAss?: unknown;
 				pairs?: unknown;
 			};
 			if (!ocrConfigured(getAppConfig().defaults)) throw new Error(NOT_CONFIGURED);
+			const convertToAss = typeof body.convertToAss === "boolean" ? body.convertToAss : undefined;
 			const languages = Array.isArray(body.languages)
 				? body.languages.filter((l): l is string => typeof l === "string" && !!l.trim()).map((l) => l.trim())
 				: [];
@@ -143,7 +154,13 @@ export function registerOcrRoutes(app: Web, config: AppConfig): void {
 			const skipped: string[] = [];
 			for (const { target, source } of work) {
 				try {
-					jobIds.push(queueOcr(target, source ? { sourcePath: source, languages } : { languages, removePictures: body.removePictures === true }, config).id);
+					jobIds.push(
+						queueOcr(
+							target,
+							source ? { sourcePath: source, languages, convertToAss } : { languages, removePictures: body.removePictures === true, convertToAss },
+							config,
+						).id,
+					);
 				} catch (error) {
 					skipped.push(`${target}: ${error instanceof Error ? error.message : String(error)}`);
 				}

@@ -1300,11 +1300,11 @@ export async function fetchOcrTracks(path: string, source?: string): Promise<{ c
 	return data;
 }
 
-export async function queueOcrJob(path: string, streams: number[], removePictures: boolean, source?: string): Promise<{ jobId: string }> {
+export async function queueOcrJob(path: string, streams: number[], removePictures: boolean, source?: string, convertToAss = false): Promise<{ jobId: string }> {
 	const response = await authFetch(`${API}/api/ocr/jobs`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ path, streams, removePictures, source }),
+		body: JSON.stringify({ path, streams, removePictures, source, convertToAss }),
 	});
 	const data = await response.json();
 	if (!response.ok) throw new Error(data?.error || "Could not queue OCR");
@@ -1316,7 +1316,7 @@ export interface OcrPair {
 	targetName: string;
 	sourcePath: string;
 	sourceName: string;
-	method: "episode" | "order" | "none";
+	method: "episode" | "absolute" | "order" | "none" | "manual";
 }
 
 export async function fetchOcrPairs(folder: string, sourceFolder: string, recursive: boolean): Promise<{ pairs: OcrPair[]; unmatchedSources: string[] }> {
@@ -1335,6 +1335,7 @@ export async function queueOcrBatch(opts: {
 	recursive: boolean;
 	languages: string[];
 	removePictures: boolean;
+	convertToAss?: boolean;
 	pairs?: Array<{ targetPath: string; sourcePath: string }>;
 }): Promise<{ jobIds: string[]; skipped: string[] }> {
 	const response = await authFetch(`${API}/api/ocr/batch`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(opts) });

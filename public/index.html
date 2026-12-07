@@ -72,7 +72,7 @@
 								</svg>
 								Subtitle search
 							</button>
-							<button title="Read picture subtitles (PGS) into text tracks with a vision model" class="nav-menu-item" role="menuitem" id="open-subocr-btn">
+							<button title="Read PGS or VobSub subtitles into text tracks with a vision model" class="nav-menu-item" role="menuitem" id="open-subocr-btn">
 								<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
 									<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
 									<path d="M7 12h10M7 16h6" />
@@ -664,8 +664,8 @@
 										<div class="setting-group">
 											<div id="default-ocr-enabled" class="toggle-group"></div>
 											<div class="lang-filter-hint">
-												Reads picture subtitles (PGS) with a vision model and adds them as text tracks, for languages and kinds that have no text track yet.
-												They can then be styled and translated. The PGS tracks are kept.
+												Reads PGS or VobSub subtitles with a vision model and adds them as text tracks, for languages and kinds that have no text track yet.
+												They can then be styled and translated. The picture tracks are kept.
 											</div>
 										</div>
 										<div class="setting-group">
@@ -1043,8 +1043,8 @@
 										<div class="setting-group">
 											<div id="job-ocr-enabled" class="toggle-group"></div>
 											<div class="lang-filter-hint">
-												Reads picture subtitles (PGS) with a vision model and adds them as text tracks, for languages and kinds that have no text track yet.
-												They can then be styled and translated. The PGS tracks are kept.
+												Reads PGS or VobSub subtitles with a vision model and adds them as text tracks, for languages and kinds that have no text track yet.
+												They can then be styled and translated. The picture tracks are kept.
 											</div>
 										</div>
 										<div class="setting-group">
@@ -2167,7 +2167,7 @@
 					<div class="modal-header">
 						<div>
 							<h2>Subtitle OCR</h2>
-							<div class="repair-subtitle">Read picture subtitles (PGS) into text tracks with a vision model, without re-encoding</div>
+							<div class="repair-subtitle">Read PGS or VobSub subtitles into text tracks with a vision model, without re-encoding</div>
 						</div>
 						<button class="btn-close" id="subocr-close" aria-label="Close subtitle OCR">&times;</button>
 					</div>
@@ -2226,6 +2226,7 @@
 						<div id="subocr-error" class="sub-preview-error" role="alert" style="display: none"></div>
 						<div id="subocr-tracks"></div>
 						<div class="setting-group">
+							<label class="toggle-label"><input type="checkbox" id="subocr-ass" checked />&nbsp;Output styled ASS tracks</label>
 							<label class="toggle-label"><input type="checkbox" id="subocr-remove" />&nbsp;Remove the picture tracks that were read</label>
 							<div class="lang-filter-hint">
 								The text tracks get your subtitle style and font. A track that cannot be read is left as it is and shown as a warning on the job.

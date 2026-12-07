@@ -380,7 +380,7 @@ export interface JobSettings {
 	/** Also download this many of the most used languages (0, 10, 20 or 30). Default 0. */
 	subtitleDownloadExtraLanguages?: number;
 	// Picture subtitle OCR
-	/** Convert picture subtitles (PGS) to text tracks with a vision model. Default false. */
+	/** Convert PGS or VobSub picture subtitles to text tracks with a vision model. Default false. */
 	ocrPictureSubtitles?: boolean;
 	/** API wire format of the OCR model. Default "openai". */
 	ocrProvider?: "openai" | "anthropic";

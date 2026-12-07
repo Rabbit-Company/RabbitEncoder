@@ -5,6 +5,7 @@ import { join } from "path";
 import { inflateSync } from "zlib";
 import { getDefaultJobSettings } from "../../src/core/config";
 import { run } from "../../src/core/process";
+import { fontRegistry } from "../../src/fonts/fonts";
 import type { AppConfig, Job, JobSettings } from "../../src/core/types";
 import { cleanOcrText } from "../../src/ocr/ocr";
 import { addedDefaults } from "../../src/translate/translate-step";
@@ -119,6 +120,9 @@ describe("cleanOcrText", () => {
 	];
 
 	beforeAll(async () => {
+		// Other suites can leave the shared registry pointing at fonts in a removed temp directory.
+		fontRegistry.configure(join(root, "stock-fonts"), join(root, "user-fonts"));
+		await fontRegistry.reload();
 		writeFileSync(join(root, "eng.sup"), buildPgs(cues));
 		const a = await run([
 			"ffmpeg",
@@ -237,7 +241,7 @@ describe("cleanOcrText", () => {
 			currentStage: "",
 			steps: [],
 			replaceSource: true,
-			settings: { ...getDefaultJobSettings(), ocrBaseUrl: "http://ocr.example/v1", ocrModel: "surya" },
+			settings: { ...getDefaultJobSettings(), ocrBaseUrl: "http://ocr.example/v1", ocrModel: "surya", convertSrtToAss: !!ocr.convertToAss },
 			subtitleAddPlan: { targetPath: video, workDir: join(folder, "work"), tracks: [], ocr },
 		} as Job;
 		const config = { tempDir: join(root, `tmp-${name}`), outputDir: join(root, "out"), recycleBinDir: "", organization: "RabbitCompany" } as AppConfig;
@@ -256,6 +260,12 @@ describe("cleanOcrText", () => {
 		expect(done.steps.map((s) => s.label)).toEqual(["Read Subtitles", "Mux", "Write Output"]);
 		// With the picture track gone, the text is the only English subtitle, so it is the default.
 		expect(await subtitleTracks(done.inputPath)).toEqual([["SubRip/SRT", "Full Subtitles [OCR]", true]]);
+	}, 60_000);
+
+	it("writes styled ASS when requested for an OCR job", async () => {
+		const done = await ocrTool("tool-ass", { streams: [2], convertToAss: true });
+		expect(done.error).toBeUndefined();
+		expect((await subtitleTracks(done.inputPath))[0]![0]).toBe("SubStationAlpha");
 	}, 60_000);
 
 	it("reads picture tracks by language for folder jobs, and leaves files without them alone", async () => {

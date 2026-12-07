@@ -484,7 +484,7 @@ export interface JobSettings {
 	/** Also download this many of the most used languages (0, 10, 20 or 30), one try each and only while enough quota is left. Default 0. */
 	subtitleDownloadExtraLanguages?: number;
 	// Picture subtitle OCR
-	/** Convert picture subtitles (PGS) to text tracks with a vision model. Default false. */
+	/** Convert PGS or VobSub picture subtitles to text tracks with a vision model. Default false. */
 	ocrPictureSubtitles?: boolean;
 	/** API wire format of the OCR model. Default "openai". */
 	ocrProvider?: "openai" | "anthropic";
@@ -683,6 +683,8 @@ export interface SubtitleAddTrack {
 
 /** Picture subtitle tracks to read with OCR before muxing. */
 export interface SubtitleOcrRequest {
+	/** Convert the OCR text to styled ASS for this job, regardless of the global SRT setting. */
+	convertToAss?: boolean;
 	/** Original to read the picture tracks from, when the video itself no longer has them. Its timing is checked against the video. */
 	sourcePath?: string;
 	/** Stream indexes to read. Without them, every picture track with no text track in its language and kind. */

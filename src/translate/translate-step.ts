@@ -15,7 +15,7 @@ import {
 	normalizeLanguageGroup,
 	type SubtitleTrackType,
 } from "../tracks/tracks";
-import { ocrEnabled, ocrPgsTrack, pictureTrackFlagArgs, unreadPictureTracks } from "../ocr/ocr";
+import { ocrEnabled, ocrPictureTrack, pictureTrackFlagArgs, unreadPictureTracks } from "../ocr/ocr";
 import { dialogueStyleNames } from "../subtitles/ass-classifier";
 import { styleSrtAss, restyleAssDialogueFont } from "../subtitles/ass-style";
 import {
@@ -576,7 +576,7 @@ interface OcrRead {
 }
 
 /**
- * Reads every picture subtitle (PGS) whose language and kind has no text
+ * Reads every PGS or VobSub subtitle whose language and kind has no text
  * track yet. A track that cannot be read is reported and left out.
  */
 async function ocrPictureTracks(params: RunTranslateStepParams): Promise<OcrRead> {
@@ -587,7 +587,7 @@ async function ocrPictureTracks(params: RunTranslateStepParams): Promise<OcrRead
 	for (const [n, stream] of pictures.entries()) {
 		const label = `track ${stream.index} (${stream.language || "und"})`;
 		try {
-			const srt = await ocrPgsTrack({
+			const srt = await ocrPictureTrack({
 				inputPath,
 				stream,
 				tempDir,

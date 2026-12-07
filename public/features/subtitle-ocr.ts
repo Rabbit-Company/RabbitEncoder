@@ -17,6 +17,7 @@ let sourceFolder = "";
 /** Encode and original pairs for a folder, null until matched. */
 let pairs: OcrPair[] | null = null;
 let unmatchedSources = 0;
+let sourceOptions: string[] = [];
 const skippedPairs = new Set<string>();
 let tracks: OcrTrackInfo[] | null = null;
 const chosen = new Set<number>();
@@ -70,7 +71,7 @@ function renderTracks(): void {
 	}
 	const pictures = tracks.filter((t) => t.picture);
 	if (!pictures.length) {
-		container.innerHTML = `<div class="lang-filter-hint">${sourcePath ? "The original" : "This video"} has no PGS picture subtitles.${
+		container.innerHTML = `<div class="lang-filter-hint">${sourcePath ? "The original" : "This video"} has no PGS or VobSub picture subtitles.${
 			sourcePath ? "" : " If its original still has them, choose the original."
 		}</div>`;
 		return;
@@ -93,7 +94,13 @@ function renderTracks(): void {
 	container.innerHTML = `<div class="setting-group"><label>${heading}</label>${rows}${timing}</div>`;
 }
 
-const METHOD_LABELS: Record<OcrPair["method"], string> = { episode: "same episode", order: "file order", none: "no match" };
+const METHOD_LABELS: Record<OcrPair["method"], string> = {
+	episode: "same episode",
+	absolute: "episode offset",
+	order: "file order",
+	none: "no match",
+	manual: "chosen",
+};
 
 function renderPairs(): void {
 	const container = byId("subocr-pairs");
@@ -105,14 +112,23 @@ function renderPairs(): void {
 		.map((pair) => {
 			const usable = !!pair.sourcePath;
 			const on = usable && !skippedPairs.has(pair.targetPath);
-			return `<label class="toggle-label subocr-track">
-				<input type="checkbox" data-subocr-pair="${escapeHtml(pair.targetPath)}"${on ? " checked" : ""}${usable ? "" : " disabled"} />
-				<span>${escapeHtml(pair.targetName)} <span class="hdr-note">${usable ? `from ${escapeHtml(pair.sourceName)}, ${METHOD_LABELS[pair.method]}` : "no original found"}</span></span>
-			</label>`;
+			const options = sourceOptions
+				.map(
+					(path) =>
+						`<option value="${escapeHtml(path)}"${path === pair.sourcePath ? " selected" : ""}>${escapeHtml(path.startsWith(sourceFolder + "/") ? path.slice(sourceFolder.length + 1) : fileName(path))}</option>`,
+				)
+				.join("");
+			return `<div class="subocr-pair-row">
+				<label class="toggle-label subocr-track">
+					<input type="checkbox" data-subocr-pair="${escapeHtml(pair.targetPath)}"${on ? " checked" : ""}${usable ? "" : " disabled"} />
+					<span>${escapeHtml(pair.targetName)} <span class="hdr-note">${usable ? `from ${escapeHtml(pair.sourceName)}, ${METHOD_LABELS[pair.method]}` : "no original found"}</span></span>
+				</label>
+				<select class="select-input" data-subocr-source="${escapeHtml(pair.targetPath)}" aria-label="Original for ${escapeHtml(pair.targetName)}"><option value="">No original</option>${options}</select>
+			</div>`;
 		})
 		.join("");
 	const unmatched = unmatchedSources ? `<div class="lang-filter-hint">${unmatchedSources} original(s) matched no encode.</div>` : "";
-	container.innerHTML = `<div class="setting-group"><label>Encodes and their originals</label>${rows}${unmatched}</div>`;
+	container.innerHTML = `<div class="setting-group"><label>Encodes and their originals</label><div class="lang-filter-hint">Check each match. Choose another original where episode files are mislabeled.</div>${rows}${unmatched}</div>`;
 }
 
 function chosenPairs(): OcrPair[] {
@@ -247,6 +263,9 @@ export async function matchSubtitleOcrFiles(): Promise<void> {
 		const result = await fetchOcrPairs(folderPath, sourceFolder, inputById("subocr-recursive").checked);
 		pairs = result.pairs;
 		unmatchedSources = result.unmatchedSources.length;
+		sourceOptions = [...new Set([...result.pairs.map((pair) => pair.sourcePath).filter(Boolean), ...result.unmatchedSources])].sort((a, b) =>
+			a.localeCompare(b, undefined, { numeric: true }),
+		);
 		skippedPairs.clear();
 	} catch (error) {
 		setError(errorMessage(error));
@@ -262,7 +281,19 @@ export function resetSubtitleOcrPairs(): void {
 }
 
 export function handleSubtitleOcrPairsChange(event: Event): void {
-	const input = event.target as HTMLInputElement;
+	const input = event.target;
+	if (input instanceof HTMLSelectElement && input.dataset.subocrSource) {
+		const pair = pairs?.find((item) => item.targetPath === input.dataset.subocrSource);
+		if (!pair || (input.value && !sourceOptions.includes(input.value))) return;
+		pair.sourcePath = input.value;
+		pair.sourceName = input.value ? fileName(input.value) : "";
+		pair.method = input.value ? "manual" : "none";
+		if (input.value) skippedPairs.delete(pair.targetPath);
+		renderPairs();
+		updateQueueButton();
+		return;
+	}
+	if (!(input instanceof HTMLInputElement)) return;
 	const target = input.dataset?.subocrPair;
 	if (!target) return;
 	if (input.checked) skippedPairs.delete(target);
@@ -284,9 +315,10 @@ export async function queueSubtitleOcr(): Promise<void> {
 	button.disabled = true;
 	setError("");
 	const removePictures = inputById("subocr-remove").checked;
+	const convertToAss = inputById("subocr-ass").checked;
 	try {
 		if (scope === "file") {
-			await queueOcrJob(targetPath, [...chosen], removePictures, sourcePath || undefined);
+			await queueOcrJob(targetPath, [...chosen], removePictures, sourcePath || undefined, convertToAss);
 			byId("subocr-result").textContent = `Queued OCR for ${fileName(targetPath)}.`;
 		} else {
 			const languages = inputById("subocr-languages")
@@ -299,6 +331,7 @@ export async function queueSubtitleOcr(): Promise<void> {
 				recursive: inputById("subocr-recursive").checked,
 				languages,
 				removePictures,
+				convertToAss,
 				...(sourceFolder ? { pairs: chosenPairs().map((p) => ({ targetPath: p.targetPath, sourcePath: p.sourcePath })) } : {}),
 			});
 			byId("subocr-result").textContent = `Queued ${result.jobIds.length} ${result.jobIds.length === 1 ? "file" : "files"}${
