@@ -696,6 +696,10 @@ a.btn {
 	width: min(620px, calc(100vw - 32px));
 }
 
+.modal.modal-subocr {
+	width: min(1400px, calc(100vw - 32px));
+}
+
 .modal.modal-about {
 	width: min(700px, calc(100vw - 32px));
 }
@@ -5836,9 +5840,39 @@ a.btn {
 
 .subocr-pair-row {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr) minmax(220px, 42%);
-	align-items: center;
-	gap: 8px;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	align-items: start;
+	gap: 16px;
+	padding: 10px 0;
+	border-bottom: 1px solid var(--border-subtle);
+}
+
+.subocr-pair-head {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 16px;
+	margin-top: 12px;
+	color: var(--text-2);
+	font-size: 0.72rem;
+	font-weight: 600;
+}
+
+.subocr-pair-target {
+	align-items: flex-start;
+	min-width: 0;
+}
+
+.subocr-pair-target span,
+.subocr-pair-source-name {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.subocr-pair-source {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	gap: 4px;
 }
 
 .subocr-pair-row .select-input {
@@ -5847,8 +5881,15 @@ a.btn {
 }
 
 @media (max-width: 700px) {
+	.subocr-pair-head {
+		display: none;
+	}
 	.subocr-pair-row {
 		grid-template-columns: 1fr;
+		gap: 4px;
+	}
+	.subocr-pair-source {
+		padding-left: 22px;
 	}
 }
 

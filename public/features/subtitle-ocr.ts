@@ -119,16 +119,19 @@ function renderPairs(): void {
 				)
 				.join("");
 			return `<div class="subocr-pair-row">
-				<label class="toggle-label subocr-track">
+				<label class="toggle-label subocr-track subocr-pair-target" title="${escapeHtml(pair.targetPath)}">
 					<input type="checkbox" data-subocr-pair="${escapeHtml(pair.targetPath)}"${on ? " checked" : ""}${usable ? "" : " disabled"} />
-					<span>${escapeHtml(pair.targetName)} <span class="hdr-note">${usable ? `from ${escapeHtml(pair.sourceName)}, ${METHOD_LABELS[pair.method]}` : "no original found"}</span></span>
+					<span>${escapeHtml(pair.targetName)}</span>
 				</label>
-				<select class="select-input" data-subocr-source="${escapeHtml(pair.targetPath)}" aria-label="Original for ${escapeHtml(pair.targetName)}"><option value="">No original</option>${options}</select>
+				<div class="subocr-pair-source">
+					<select class="select-input" data-subocr-source="${escapeHtml(pair.targetPath)}" aria-label="Original for ${escapeHtml(pair.targetName)}"><option value="">No original</option>${options}</select>
+					<span class="subocr-pair-source-name" title="${escapeHtml(pair.sourcePath)}">${usable ? escapeHtml(pair.sourceName) : "No original selected"} <span class="hdr-note">${METHOD_LABELS[pair.method]}</span></span>
+				</div>
 			</div>`;
 		})
 		.join("");
 	const unmatched = unmatchedSources ? `<div class="lang-filter-hint">${unmatchedSources} original(s) matched no encode.</div>` : "";
-	container.innerHTML = `<div class="setting-group"><label>Encodes and their originals</label><div class="lang-filter-hint">Check each match. Choose another original where episode files are mislabeled.</div>${rows}${unmatched}</div>`;
+	container.innerHTML = `<div class="setting-group"><label>Encodes and their originals</label><div class="lang-filter-hint">Check each match. Choose another original where episode files are mislabeled.</div><div class="subocr-pair-head"><span>Encode</span><span>Original</span></div>${rows}${unmatched}</div>`;
 }
 
 function chosenPairs(): OcrPair[] {
