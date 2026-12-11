@@ -15,8 +15,16 @@ describe("parseEpisodeKey", () => {
 		expect(parseEpisodeKey("Show (2026) [1080p][x265].mkv")).toBeNull();
 	});
 
+	test("reads a number that ends the name", () => {
+		expect(parseEpisodeKey("[Group] Show Name 01 (BD 1080p AV1).mkv")).toEqual({ season: 1, episode: 1 });
+		expect(parseEpisodeKey("[Group] Show 2nd Season 12v2 [1080p].mkv")).toEqual({ season: 2, episode: 12 });
+		expect(parseEpisodeKey("Blade Runner 2049.mkv")).toBeNull();
+		expect(parseEpisodeKey("Movie.H.264.mkv")).toBeNull();
+	});
+
 	test("returns null when there is no episode to read", () => {
 		expect(parseEpisodeKey("Movie.mkv")).toBeNull();
+		expect(parseEpisodeKey("[Group] Show The Movie (2000) (BD 1080p AV1).mkv")).toBeNull();
 	});
 });
 

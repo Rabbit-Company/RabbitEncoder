@@ -31,6 +31,8 @@ const PATTERNS: { re: RegExp; season: ((m: RegExpMatchArray) => number) | null; 
 	{ re: /\bE(?:p(?:isode)?)?[\s._-]*(\d{1,4})\b/i, season: null, episode: (m) => Number(m[1]) },
 	// "Show Name - 02" / "Show Name - 02v2", the usual fansub form
 	{ re: /(?:^|[\s._])-[\s._]*(\d{1,4})(?:v\d+)?(?=$|[\s._-])/, season: null, episode: (m) => Number(m[1]) },
+	// "[Group] Show Name 02 (BD 1080p)", a number ending the name. A year there is not an episode.
+	{ re: /(?:^|[\s_])(\d{1,4})(?:v\d+)?[\s_]*$/, season: null, episode: (m) => (/^(?:19|20)\d\d$/.test(m[1]!) ? NaN : Number(m[1])) },
 ];
 
 /**
