@@ -966,6 +966,8 @@ export interface RepairPlan {
 	audioTracks?: RepairAudioTrackPlan[];
 	/** Every audio track ID of the target in the order wanted. Leave out to keep the order. */
 	audioOrder?: number[];
+	/** Target audio track IDs to leave out of the output. */
+	removeAudio?: number[];
 	/** Fonts the target's subtitles use but it does not carry. */
 	fontFix?: RepairFontFix;
 	/**
@@ -1182,6 +1184,8 @@ export interface RepairAuditGroupEdit {
 	subtitleOrder?: number[];
 	/** The positions of the subtitle tracks to remove from every file of the group. */
 	removeSubtitles?: number[];
+	/** The positions of the audio tracks to remove from every file of the group. */
+	removeAudio?: number[];
 	replaceTarget: boolean;
 }
 

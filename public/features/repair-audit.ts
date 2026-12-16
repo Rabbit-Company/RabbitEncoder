@@ -41,8 +41,9 @@ let originalAudio = "";
 /** First positions of the group's tracks in the order wanted. Metadata stays at the first position. */
 let audioOrder: number[] = [];
 let subtitleOrder: number[] = [];
-/** First positions of the group's subtitle tracks to remove from every file. */
+/** First positions of the group's tracks to remove from every file. */
 const removedSubtitles = new Set<number>();
+const removedAudio = new Set<number>();
 let queueingGroup = false;
 const queuedPaths = new Set<string>();
 /** Subtitle languages ticked for removal. */
@@ -80,17 +81,26 @@ function audioMetadata(track: RepairAuditTrack): RepairAuditAudioMetadata {
 	};
 }
 
-const reordered = (order: number[]): boolean => order.some((index, position) => index !== position);
-
-function groupEdited(): { audio: boolean; subtitles: boolean; audioOrder: boolean; subtitleOrder: boolean; removed: boolean } {
+function groupEdited(): {
+	audio: boolean;
+	subtitles: boolean;
+	audioOrder: boolean;
+	subtitleOrder: boolean;
+	removed: boolean;
+	removedAudio: boolean;
+} {
 	const kept = subtitleOrder.filter((index) => !removedSubtitles.has(index));
+	const keptAudio = audioOrder.filter((index) => !removedAudio.has(index));
 	const keptMetadata = (list: RepairAuditSubtitleMetadata[]) => JSON.stringify(list.filter((_, index) => !removedSubtitles.has(index)));
+	const keptAudioMetadata = (list: RepairAuditAudioMetadata[]) => JSON.stringify(list.filter((_, index) => !removedAudio.has(index)));
+	const inOrder = (list: number[]) => list.some((index, position) => index > (list[position + 1] ?? Infinity));
 	return {
-		audio: JSON.stringify(groupAudio) !== originalAudio,
+		audio: keptAudioMetadata(groupAudio) !== keptAudioMetadata(JSON.parse(originalAudio)),
 		subtitles: keptMetadata(groupSubtitles) !== keptMetadata(originalSubtitles),
-		audioOrder: reordered(audioOrder),
-		subtitleOrder: kept.some((index, position) => index > (kept[position + 1] ?? Infinity)),
+		audioOrder: inOrder(keptAudio),
+		subtitleOrder: inOrder(kept),
 		removed: removedSubtitles.size > 0,
+		removedAudio: removedAudio.size > 0,
 	};
 }
 
@@ -253,16 +263,21 @@ function renderGroupEditor(): void {
 	const moved = (index: number, position: number) => (index === position ? "" : `<span class="repair-audit-moved">was ${index + 1}</span>`);
 	const audioRows = audioOrder
 		.map((index, position) => [groupAudio[index]!, index, position] as const)
-		.map(
-			([track, index, position]) => `<div class="repair-track">
-			<div class="repair-track-head"><span class="sub-track-id">Audio ${position + 1}</span><span class="repair-codec">${escapeHtml(audioTracks[index]?.codec)}</span>${moved(index, position)}${moveButtons("audio", index, position, audioOrder.length)}</div>
+		.map(([track, index, position]) => {
+			const removed = removedAudio.has(index);
+			const toggle = `<button class="btn btn-ghost btn-sm${removed ? "" : " repair-remove-track"}" type="button" data-audit-remove-audio="${index}" title="${removed ? "Keep this audio track" : "Remove this audio track from every file in the group"}">${removed ? "Keep" : "Remove"}</button>`;
+			const head = `<div class="repair-track-head"><span class="sub-track-id">Audio ${position + 1}</span><span class="repair-codec">${escapeHtml(audioTracks[index]?.codec)}</span>${moved(index, position)}${moveButtons("audio", index, position, audioOrder.length, toggle)}</div>`;
+			if (removed)
+				return `<div class="repair-track is-removed">${head}<div class="repair-audit-removed-note"><span>${escapeHtml(track.title || "Untitled")}</span> ${escapeHtml(track.language)} is removed from every file</div></div>`;
+			return `<div class="repair-track">
+			${head}
 			<div class="repair-track-fields repair-audit-metadata-fields">
 				<label>Track name<input class="repair-input" data-audit-kind="audio" data-audit-track="${index}" data-audit-field="title" value="${escapeHtml(track.title)}" maxlength="512"></label>
 				${languageField("audio", index, track.language)}
 			</div>
 			<div class="repair-flags">${audioFlags.map(([field, label]) => `<label class="repair-flag"${field === "isVisualImpaired" ? ' title="For visually impaired viewers, such as an audio description"' : ""}><input type="checkbox" data-audit-kind="audio" data-audit-track="${index}" data-audit-field="${field}" ${track[field] ? "checked" : ""}> ${label}</label>`).join("")}</div>
-		</div>`,
-		)
+		</div>`;
+		})
 		.join("");
 	const subtitleRows = subtitleOrder
 		.map((index, position) => [groupSubtitles[index]!, index, position] as const)
@@ -295,7 +310,7 @@ function renderGroupEditor(): void {
 				<option value="copies">New .repaired.mkv copies</option>
 			</select>
 		</label>
-		<p class="repair-subtitle">Existing files are updated after verification. Use the arrows to reorder tracks. Removed subtitle tracks are dropped from every file in the group. Compression is preserved.</p>
+		<p class="repair-subtitle">Existing files are updated after verification. Use the arrows to reorder tracks. Removed tracks are dropped from every file in the group. Compression is preserved.</p>
 		<div class="repair-audit-group-actions"><button class="btn btn-ghost" type="button" data-audit-cancel-group>Cancel</button><button class="btn btn-primary" id="repair-audit-group-queue" type="button" data-audit-queue-group ${anyGroupEdit(groupEdited()) ? "" : "disabled"}>Queue changes for ${files.length} file${files.length === 1 ? "" : "s"}</button></div>
 	</fieldset>`;
 	buttonById("repair-audit-open-btn").disabled = true;
@@ -1119,6 +1134,7 @@ async function loadAudit(options: { path?: string; jobIds?: string[] }, label?: 
 	audioOrder = [];
 	subtitleOrder = [];
 	removedSubtitles.clear();
+	removedAudio.clear();
 	queuedPaths.clear();
 	removeLanguages.clear();
 	languagesOpen = null;
@@ -1196,7 +1212,7 @@ export function handleRepairAuditClick(event: MouseEvent): void {
 	const element =
 		event.target instanceof Element
 			? event.target.closest<HTMLElement>(
-					"[data-audit-select], [data-audit-edit-group], [data-audit-cancel-group], [data-audit-queue-group], [data-audit-move], [data-audit-remove-subtitle]",
+					"[data-audit-select], [data-audit-edit-group], [data-audit-cancel-group], [data-audit-queue-group], [data-audit-move], [data-audit-remove-subtitle], [data-audit-remove-audio]",
 				)
 			: null;
 	if (!element || (element instanceof HTMLButtonElement && element.disabled)) return;
@@ -1209,7 +1225,11 @@ export function handleRepairAuditClick(event: MouseEvent): void {
 		return;
 	}
 	if (element.dataset.auditRemoveSubtitle !== undefined) {
-		toggleSubtitleRemoval(Number(element.dataset.auditRemoveSubtitle));
+		toggleTrackRemoval("subtitle", Number(element.dataset.auditRemoveSubtitle));
+		return;
+	}
+	if (element.dataset.auditRemoveAudio !== undefined) {
+		toggleTrackRemoval("audio", Number(element.dataset.auditRemoveAudio));
 		return;
 	}
 	if (element.hasAttribute("data-audit-edit-group")) {
@@ -1222,6 +1242,7 @@ export function handleRepairAuditClick(event: MouseEvent): void {
 		audioOrder = groupAudio.map((_, index) => index);
 		subtitleOrder = groupSubtitles.map((_, index) => index);
 		removedSubtitles.clear();
+		removedAudio.clear();
 		byId("repair-audit-status").textContent = "";
 		renderDetails();
 		return;
@@ -1241,13 +1262,14 @@ export function handleRepairAuditClick(event: MouseEvent): void {
 	renderDetails();
 }
 
-function toggleSubtitleRemoval(index: number): void {
-	if (removedSubtitles.has(index)) removedSubtitles.delete(index);
-	else removedSubtitles.add(index);
+function toggleTrackRemoval(kind: "audio" | "subtitle", index: number): void {
+	const removed = kind === "audio" ? removedAudio : removedSubtitles;
+	if (removed.has(index)) removed.delete(index);
+	else removed.add(index);
 	const saveMode = (byId("repair-audit-group-save-mode") as HTMLSelectElement).value;
 	renderGroupEditor();
 	(byId("repair-audit-group-save-mode") as HTMLSelectElement).value = saveMode;
-	byId("repair-audit-details").querySelector<HTMLButtonElement>(`[data-audit-remove-subtitle="${index}"]`)?.focus();
+	byId("repair-audit-details").querySelector<HTMLButtonElement>(`[data-audit-remove-${kind}="${index}"]`)?.focus();
 }
 
 function moveGroupTrack(kind: "audio" | "subtitle", index: number, step: number): void {
@@ -1298,10 +1320,15 @@ async function queueAuditGroup(): Promise<void> {
 	if (queueingGroup || !files.length || !anyGroupEdit(edited)) return;
 	const currentAudit = audit;
 	const replaceTarget = (byId("repair-audit-group-save-mode") as HTMLSelectElement).value === "existing";
-	if (edited.removed) {
-		const names = [...removedSubtitles].map((index) => groupSubtitles[index]!.title || groupSubtitles[index]!.language).join(", ");
-		const count = removedSubtitles.size;
-		if (!confirm(`Remove ${count} subtitle track${count === 1 ? "" : "s"} (${names}) from ${files.length} file${files.length === 1 ? "" : "s"}?`)) return;
+	if (edited.removed || edited.removedAudio) {
+		const describe = (kind: string, removed: Set<number>, list: { title: string; language: string }[]) => {
+			if (!removed.size) return "";
+			const names = [...removed].map((index) => list[index]!.title || list[index]!.language).join(", ");
+			return `${removed.size} ${kind} track${removed.size === 1 ? "" : "s"} (${names})`;
+		};
+		const what = [describe("audio", removedAudio, groupAudio), describe("subtitle", removedSubtitles, groupSubtitles)].filter(Boolean).join(" and ");
+		const noAudio = removedAudio.size && removedAudio.size === groupAudio.length ? "\n\nThe files will have no audio left." : "";
+		if (!confirm(`Remove ${what} from ${files.length} file${files.length === 1 ? "" : "s"}?${noAudio}`)) return;
 	}
 	queueingGroup = true;
 	buttonById("repair-audit-pick-folder-btn").disabled = true;
@@ -1315,6 +1342,7 @@ async function queueAuditGroup(): Promise<void> {
 			subtitles: groupSubtitles,
 			...(edited.audio ? { audio: groupAudio } : {}),
 			...(edited.audioOrder ? { audioOrder } : {}),
+			...(edited.removedAudio ? { removeAudio: [...removedAudio] } : {}),
 			...(edited.subtitleOrder ? { subtitleOrder } : {}),
 			...(edited.removed ? { removeSubtitles: [...removedSubtitles] } : {}),
 			replaceTarget,

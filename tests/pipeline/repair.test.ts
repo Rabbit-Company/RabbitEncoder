@@ -607,6 +607,58 @@ describe("subtitle repair plans", () => {
 			buildRepairAuditGroupPlans(files, { paths: [], expectedTracks: tracks, subtitles: [tracks[2]!], audio: audio.slice(0, 1), replaceTarget: false }),
 		).toThrow("preserve every audio track");
 	});
+
+	test("group edits remove chosen audio positions from every file and keep the order of the rest", () => {
+		const tracks = [
+			auditTrack("audio", "ja", "Japanese", { id: 1 }),
+			auditTrack("audio", "en", "English", { id: 2 }),
+			auditTrack("audio", "en", "Commentary", { id: 3 }),
+			auditTrack("subtitles", "en", "Full", { id: 4 }),
+		];
+		const files = [0, 1].map((index) => ({ path: `/show/e0${index + 1}.mkv`, tracks: tracks.map((track) => ({ ...track, id: track.id + index * 5 })) }));
+		const audio = tracks.filter((track) => track.type === "audio").map((track) => ({ ...track }));
+		audio[2]!.title = "Ignored";
+		const edit: RepairAuditGroupEdit = {
+			paths: files.map((file) => file.path),
+			expectedTracks: tracks,
+			subtitles: tracks.filter((track) => track.type === "subtitles"),
+			audio,
+			audioOrder: [1, 0, 2],
+			removeAudio: [2],
+			replaceTarget: true,
+		};
+		const plans = buildRepairAuditGroupPlans(files, edit);
+		expect(plans.map((plan) => [plan.removeAudio, plan.audioOrder, plan.audioTracks])).toEqual([
+			[[3], [2, 1, 3], undefined],
+			[[8], [7, 6, 8], undefined],
+		]);
+		expect(() => buildRepairAuditGroupPlans(files, { ...edit, removeAudio: [3] })).toThrow("must name audio tracks");
+
+		const target = {
+			tracks: [
+				{ id: 0, type: "video", codec: "AV1", properties: {} },
+				{ id: 1, type: "audio", codec: "Opus", properties: {} },
+				{ id: 2, type: "audio", codec: "Opus", properties: {} },
+				{ id: 3, type: "audio", codec: "Opus", properties: {} },
+				{ id: 4, type: "subtitles", codec: "SubStationAlpha", properties: {} },
+			],
+		} as any;
+		const plan = plans[0]!;
+		expect(isMetadataOnlyRepair(plan, target)).toBe(false);
+		const args = buildRepairMkvmergeArgs({ outputPath: "/tmp/out.mkv", plan, target, prepared: [] });
+		expect(args[args.indexOf("--track-order") + 1]).toBe("0:0,0:2,0:1,0:4");
+		expect(args[args.indexOf("--audio-tracks") + 1]).toBe("2,1");
+
+		const silent = buildRepairMkvmergeArgs({
+			outputPath: "/tmp/out.mkv",
+			plan: { ...plan, audioOrder: undefined, removeAudio: [1, 2, 3] },
+			target,
+			prepared: [],
+		});
+		expect(silent[silent.indexOf("--track-order") + 1]).toBe("0:0,0:4");
+		expect(silent).toContain("--no-audio");
+		expect(() => sanitizeRepairPlan({ ...plan, removeAudio: [1], trimAudio: [1] })).toThrow("cannot also be edited or cut");
+	});
 });
 
 describe("repair font retention", () => {

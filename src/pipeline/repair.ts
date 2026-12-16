@@ -744,10 +744,11 @@ export function buildRepairAuditGroupPlans(files: Pick<RepairAuditFile, "path" |
 	const audioCount = edit.expectedTracks.filter((track) => track.type === "audio").length;
 	if (edit.subtitles.length !== subtitleCount) throw new Error("Group edits must preserve every subtitle track");
 	if (edit.audio && edit.audio.length !== audioCount) throw new Error("Group edits must preserve every audio track");
-	if (!subtitleCount && !edit.audio?.length && !edit.audioOrder) throw new Error("The group has no tracks to edit");
+	if (!subtitleCount && !edit.audio?.length && !edit.audioOrder && !edit.removeAudio?.length) throw new Error("The group has no tracks to edit");
 	const audioOrder = groupOrder(edit.audioOrder, audioCount, "audio");
 	const subtitleOrder = groupOrder(edit.subtitleOrder, subtitleCount, "subtitle");
-	const removeSubtitles = groupRemovals(edit.removeSubtitles, subtitleCount);
+	const removeSubtitles = groupRemovals(edit.removeSubtitles, subtitleCount, "subtitle");
+	const removeAudio = groupRemovals(edit.removeAudio, audioCount, "audio");
 	return files.map((file) => {
 		if (auditSignature(file) !== expectedSignature) throw new Error(`${basename(file.path)} metadata changed since the audit. Audit the folder again.`);
 		const fileAudio = file.tracks.filter((track) => track.type === "audio");
@@ -755,7 +756,7 @@ export function buildRepairAuditGroupPlans(files: Pick<RepairAuditFile, "path" |
 		// Only audio tracks that actually change are touched, so the rest keep their stored tags exactly.
 		const audioTracks = fileAudio.flatMap((track, index): RepairAudioTrackPlan[] => {
 			const metadata = edit.audio?.[index];
-			if (!metadata) return [];
+			if (!metadata || removeAudio.has(index)) return [];
 			const next = audioMetadataOf({ ...track, ...metadata });
 			return JSON.stringify(next) === JSON.stringify(audioMetadataOf(track)) ? [] : [{ trackId: track.id, ...next }];
 		});
@@ -764,6 +765,7 @@ export function buildRepairAuditGroupPlans(files: Pick<RepairAuditFile, "path" |
 			replaceTarget: edit.replaceTarget,
 			...(audioTracks.length ? { audioTracks } : {}),
 			...(audioOrder ? { audioOrder: audioOrder.map((index) => fileAudio[index]!.id) } : {}),
+			...(removeAudio.size ? { removeAudio: [...removeAudio].map((index) => fileAudio[index]!.id) } : {}),
 			// Metadata stays at each track's first position, the order only says where it goes.
 			tracks: (subtitleOrder ?? fileSubtitles.map((_, index) => index))
 				.filter((index) => !removeSubtitles.has(index))
@@ -789,12 +791,12 @@ export function buildRepairAuditGroupPlans(files: Pick<RepairAuditFile, "path" |
 	});
 }
 
-/** The positions of the group's subtitle tracks to drop from every file. */
-function groupRemovals(raw: unknown, count: number): Set<number> {
+/** The positions of the group's tracks of one kind to drop from every file. */
+function groupRemovals(raw: unknown, count: number, kind: "audio" | "subtitle"): Set<number> {
 	if (raw === undefined) return new Set();
 	const positions = Array.isArray(raw) ? raw.map(Number) : [];
 	if (!Array.isArray(raw) || positions.some((index) => !Number.isInteger(index) || index < 0 || index >= count))
-		throw new Error("Subtitle removals must name subtitle tracks of the group");
+		throw new Error(`${kind === "audio" ? "Audio" : "Subtitle"} removals must name ${kind} tracks of the group`);
 	return new Set(positions);
 }
 
@@ -923,6 +925,9 @@ export function sanitizeRepairPlan(raw: RepairPlan): RepairPlan {
 	const fonts = raw.fonts ? { rebuild: true as const, subset: !!raw.fonts.subset } : null;
 	const trimSubtitles = sanitizeTrimSubtitles(raw.trimSubtitles, tracks);
 	const trimAudio = sanitizeTrimAudio(raw.trimAudio);
+	const removeAudio = sanitizeRemoveAudio(raw.removeAudio);
+	if (removeAudio.some((id) => trimAudio.includes(id) || audioTracks.some((track) => track.trackId === id)))
+		throw new Error("A removed audio track cannot also be edited or cut");
 	const retimeSubtitles = sanitizeRetimeSubtitles(raw.retimeSubtitles, tracks);
 	return {
 		targetPath,
@@ -933,6 +938,7 @@ export function sanitizeRepairPlan(raw: RepairPlan): RepairPlan {
 		tracks,
 		...(audioTracks.length ? { audioTracks } : {}),
 		...(audioOrder ? { audioOrder } : {}),
+		...(removeAudio.length ? { removeAudio } : {}),
 		...(fontFix ? { fontFix } : {}),
 		...(fonts ? { fonts } : {}),
 		...(trimSubtitles.length ? { trimSubtitles } : {}),
@@ -971,6 +977,14 @@ function sanitizeTrimAudio(raw: unknown): number[] {
 	if (!Array.isArray(raw) || raw.length > MAX_REPAIR_TRACKS) throw new Error("Invalid audio tracks to cut at the end of the video");
 	const ids = [...new Set(raw.map(Number))];
 	if (ids.some((id) => !Number.isInteger(id) || id < 0)) throw new Error("Invalid audio tracks to cut at the end of the video");
+	return ids;
+}
+
+function sanitizeRemoveAudio(raw: unknown): number[] {
+	if (raw === undefined) return [];
+	if (!Array.isArray(raw) || raw.length > MAX_REPAIR_TRACKS) throw new Error("Invalid audio tracks to remove");
+	const ids = [...new Set(raw.map(Number))];
+	if (ids.some((id) => !Number.isInteger(id) || id < 0)) throw new Error("Invalid audio tracks to remove");
 	return ids;
 }
 
@@ -1099,18 +1113,21 @@ function sanitizeAudioOrder(raw: unknown): number[] | null {
 	return order;
 }
 
-/** The target's audio tracks in the order the plan wants them. */
-export function orderedTargetAudio(plan: Pick<RepairPlan, "audioOrder">, target: MkvIdentification): MkvTrack[] {
+/** The target's audio tracks the output keeps, in the order the plan wants them. */
+export function orderedTargetAudio(plan: Pick<RepairPlan, "audioOrder" | "removeAudio">, target: MkvIdentification): MkvTrack[] {
 	const audio = (target.tracks || []).filter((track) => track.type === "audio");
-	if (!plan.audioOrder) return audio;
+	for (const id of plan.removeAudio ?? []) if (!audio.some((track) => track.id === id)) throw new Error(`target audio track ${id} to remove no longer exists`);
+	const kept = (tracks: MkvTrack[]) => tracks.filter((track) => !plan.removeAudio?.includes(track.id));
+	if (!plan.audioOrder) return kept(audio);
 	const ordered = plan.audioOrder.map((id) => audio.find((track) => track.id === id));
 	if (ordered.length !== audio.length || ordered.some((track) => !track)) throw new Error("The audio order must name every audio track of the target once");
-	return ordered as MkvTrack[];
+	return kept(ordered as MkvTrack[]);
 }
 
-function audioOrderChanged(plan: Pick<RepairPlan, "audioOrder">, target: MkvIdentification): boolean {
+function audioTracksChanged(plan: Pick<RepairPlan, "audioOrder" | "removeAudio">, target: MkvIdentification): boolean {
 	const audio = (target.tracks || []).filter((track) => track.type === "audio");
-	return orderedTargetAudio(plan, target).some((track, index) => track !== audio[index]);
+	const planned = orderedTargetAudio(plan, target);
+	return planned.length !== audio.length || planned.some((track, index) => track !== audio[index]);
 }
 
 function audioTrackOptions(plan: RepairAudioTrackPlan, id = plan.trackId): string[] {
@@ -1236,7 +1253,7 @@ export function isMetadataOnlyRepair(plan: RepairPlan, target: MkvIdentification
 	const originalSubtitles = (target.tracks || []).filter((track) => track.type === "subtitles");
 	return (
 		!plan.trimAudio?.length &&
-		!audioOrderChanged(plan, target) &&
+		!audioTracksChanged(plan, target) &&
 		plan.tracks.length === originalSubtitles.length &&
 		plan.tracks.every(
 			(track, index) =>
@@ -1475,7 +1492,11 @@ function audioTrimSummary(count: number): string {
 }
 
 /** After audio is ended with the video, the video keeps its length and no audio track lasts past it. */
-function assertAudioEndsWithVideo(target: MkvIdentification, output: MkvIdentification, plan: Pick<RepairPlan, "audioOrder" | "trimAudio">): void {
+function assertAudioEndsWithVideo(
+	target: MkvIdentification,
+	output: MkvIdentification,
+	plan: Pick<RepairPlan, "audioOrder" | "removeAudio" | "trimAudio">,
+): void {
 	const before = videoEndSeconds(target);
 	const after = videoEndSeconds(output);
 	if (Math.abs(before - after) > 0.5) throw new Error("Verification failed: the video length changed during repair");
@@ -1671,16 +1692,17 @@ export function buildRepairMkvmergeArgs(options: {
 	const firstTrimmedAudioFileIndex = firstPreparedFileIndex + prepared.length;
 	const trimmedIndex = (id: number) => trimmedAudio.findIndex((item) => item.trackId === id);
 
-	// Audio takes the planned order in the places the target's audio held.
+	// Audio takes the planned order in the places the target's audio held. Removed audio frees the last places.
 	const audioInOrder = orderedTargetAudio(plan, target);
 	let nextAudio = 0;
 	const targetNonSubs = (target.tracks || [])
 		.filter((track) => track.type !== "subtitles")
-		.map((track) => {
-			if (track.type !== "audio") return `0:${track.id}`;
-			const id = audioInOrder[nextAudio++]!.id;
-			const trimmed = trimmedIndex(id);
-			return trimmed < 0 ? `0:${id}` : `${firstTrimmedAudioFileIndex + trimmed}:0`;
+		.flatMap((track) => {
+			if (track.type !== "audio") return [`0:${track.id}`];
+			const next = audioInOrder[nextAudio++];
+			if (!next) return [];
+			const trimmed = trimmedIndex(next.id);
+			return [trimmed < 0 ? `0:${next.id}` : `${firstTrimmedAudioFileIndex + trimmed}:0`];
 		});
 	const plannedOrder = plan.tracks.map((track) => {
 		if (isDirect(track)) return `${track.source === "target" ? 0 : fileIndexOfSource.get(sourceIndexOf(track))}:${track.trackId}`;
@@ -1697,7 +1719,7 @@ export function buildRepairMkvmergeArgs(options: {
 	} else {
 		args.push("--no-subtitles");
 	}
-	if (trimmedAudio.length) {
+	if (trimmedAudio.length || plan.removeAudio?.length) {
 		const kept = audioInOrder.filter((track) => trimmedIndex(track.id) < 0);
 		if (kept.length) args.push("--audio-tracks", kept.map((track) => track.id).join(","));
 		else args.push("--no-audio");
@@ -2396,7 +2418,8 @@ export async function runRepairJob(job: Job, config: AppConfig, updateJob: (part
 			(verified.tracks || []).filter((track) => track.type === "audio"),
 			targetId,
 		);
-		if (trimmedAudio.length) assertAudioEndsWithVideo(targetId, verified, plan);
+		// Without an audio track that ran past the video the file can get shorter, so only the video has to keep its length.
+		if (trimmedAudio.length || plan.removeAudio?.length) assertAudioEndsWithVideo(targetId, verified, plan);
 		else if (!durationsAreCompatible(targetId, verified)) throw new Error("Verification failed: repaired duration differs from the encoded target");
 		const attachedNames = new Set((verified.attachments || []).map((attachment) => attachment.file_name));
 		const notAttached = (plan.fontFix?.attachments ?? []).find((font) => !attachedNames.has(font.fileName));

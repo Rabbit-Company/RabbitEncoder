@@ -1009,6 +1009,8 @@ export interface RepairAuditGroupEdit {
 	subtitleOrder?: number[];
 	/** The positions of the subtitle tracks to remove from every file of the group. */
 	removeSubtitles?: number[];
+	/** The positions of the audio tracks to remove from every file of the group. */
+	removeAudio?: number[];
 	replaceTarget: boolean;
 }
 
