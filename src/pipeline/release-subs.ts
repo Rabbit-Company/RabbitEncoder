@@ -131,10 +131,14 @@ export interface ReleaseSubsOptions {
 	languagePriority?: string[];
 	/** Replace a track the target has when a source offers the same language and kind from a source ranked higher. */
 	replaceWorse?: boolean;
-	/** Chosen by hand: a source track per key, or null to leave the key alone. */
-	choices?: Record<string, { sourcePath: string; trackId: number } | null>;
+	/** Chosen by hand: a source track per key, several with the encode's own tracks to keep, or null to leave the key alone. */
+	choices?: Record<string, ReleaseSubsChoice | null>;
 	mappings?: ReleaseTrackMapping[];
 }
+
+export type ReleaseSubsPick = { sourcePath: string; trackId: number };
+/** One track for the key, or with more than one track per language and type, every track to add and the encode's own tracks to keep. */
+export type ReleaseSubsChoice = ReleaseSubsPick | { tracks: ReleaseSubsPick[]; keep: number[] };
 
 export interface ReleaseCandidate {
 	sourcePath: string;
@@ -170,12 +174,14 @@ export interface ReleaseCell {
 	/** Source tracks of this language and kind, the best first. */
 	candidates: ReleaseCandidate[];
 	/**
-	 * keep: the target has it. add: the chosen candidate is added. replace: it
-	 * replaces the target's tracks. skip: left alone by choice. missing: no
-	 * file has it.
+	 * keep: the target has it. add: the chosen candidates are added. replace:
+	 * they replace target tracks. skip: left alone by choice. missing: no file
+	 * has it.
 	 */
 	action: ReleaseCellAction;
-	chosen?: ReleaseCandidate;
+	chosen: ReleaseCandidate[];
+	/** The target's tracks that stay. */
+	kept: number[];
 }
 
 export interface ReleaseAddition extends ReleaseCandidate {
@@ -259,7 +265,7 @@ export function planReleaseSubtitles(target: RepairInspectionFile, sources: Repa
 	const remapped = new Set<string>();
 	const cellFor = (k: TrackKey) => {
 		let cell = cells.get(k.key);
-		if (!cell) cells.set(k.key, (cell = { key: k.key, language: k.language, kind: k.kind, have: [], candidates: [], action: "missing" }));
+		if (!cell) cells.set(k.key, (cell = { key: k.key, language: k.language, kind: k.kind, have: [], candidates: [], action: "missing", chosen: [], kept: [] }));
 		return cell;
 	};
 	const targetKeys = new Map<number, TrackKey>();
@@ -303,22 +309,32 @@ export function planReleaseSubtitles(target: RepairInspectionFile, sources: Repa
 				a.preferredRank - b.preferredRank || format(a) - format(b) || sourceOrder.get(a.sourcePath)! - sourceOrder.get(b.sourcePath)! || a.trackId - b.trackId,
 		);
 		const choice = options.choices?.[cell.key];
-		const picked =
-			choice === null
-				? undefined
-				: choice
-					? cell.candidates.find((c) => c.sourcePath === choice.sourcePath && c.trackId === choice.trackId)
-					: cell.candidates[0];
+		const find = (pick: ReleaseSubsPick) => cell.candidates.find((c) => c.sourcePath === pick.sourcePath && c.trackId === pick.trackId);
+		const all = cell.have.map((h) => h.trackId);
 		const bestHave = Math.min(...cell.have.map((h) => h.preferredRank));
-		if (!cell.have.length) cell.action = picked ? "add" : choice === null && cell.candidates.length ? "skip" : "missing";
-		else if (picked && (choice || (options.replaceWorse && picked.preferredRank < bestHave))) cell.action = "replace";
-		else cell.action = "keep";
-		if (cell.action === "add" || cell.action === "replace") cell.chosen = picked;
+		let picked: ReleaseCandidate[] = [];
+		let kept = all;
+		if (choice && "tracks" in choice) {
+			// Picking several keeps the encode's tracks that are ticked.
+			picked = [...new Set(choice.tracks.map(find).filter((c): c is ReleaseCandidate => !!c))];
+			if (picked.length) kept = all.filter((id) => choice.keep.includes(id));
+		} else if (choice) {
+			picked = [find(choice)].filter((c): c is ReleaseCandidate => !!c);
+			if (picked.length) kept = [];
+		} else if (choice === undefined && cell.candidates[0]) {
+			const best = cell.candidates[0];
+			if (!cell.have.length) picked = [best];
+			else if (options.replaceWorse && best.preferredRank < bestHave) [picked, kept] = [[best], []];
+		}
+		if (!cell.have.length) cell.action = picked.length ? "add" : choice === null && cell.candidates.length ? "skip" : "missing";
+		else cell.action = !picked.length ? "keep" : kept.length === all.length ? "add" : "replace";
+		cell.chosen = picked;
+		cell.kept = picked.length ? kept : all;
 	}
 
 	const ordered = orderCells([...cells.values()], options.languagePriority ?? []);
-	const removals = ordered.filter((c) => c.action === "replace").flatMap((c) => c.have.map((h) => h.trackId));
-	const chosen = ordered.filter((c) => c.chosen);
+	const removals = ordered.flatMap((c) => c.have.map((h) => h.trackId).filter((id) => !c.kept.includes(id)));
+	const chosen = ordered.flatMap((cell) => cell.chosen.map((c) => ({ cell, c })));
 	const removed = new Set(removals);
 	const kept: SubtitleStreamInfo[] = target.subtitles
 		.filter((t) => !removed.has(t.id))
@@ -333,13 +349,20 @@ export function planReleaseSubtitles(target: RepairInspectionFile, sources: Repa
 		}));
 	const defaults = addedDefaults(
 		kept,
-		chosen.map((c) => ({ language: c.chosen!.language, trackType: c.kind })),
+		chosen.map(({ cell, c }) => ({ language: c.language, trackType: cell.kind })),
 	);
-	const additions = chosen.map((cell, i): ReleaseAddition => {
-		const c = cell.chosen!;
+	const names = chosen.map(({ cell, c }) => {
 		// A track given another type by hand is renamed, so its name does not contradict it.
 		const rename = options.renameTracks || !c.title || remapped.has(`${c.sourcePath}\n${c.trackId}`);
-		const trackName = rename ? buildSubtitleTrackName(cell.kind, c.title, c.credit ?? undefined) : c.title;
+		return rename ? buildSubtitleTrackName(cell.kind, c.title, c.credit ?? undefined) : c.title;
+	});
+	const additions = chosen.map(({ cell, c }, i): ReleaseAddition => {
+		// Tracks that share a language and type only tell apart by their names, so a name another one has gives way to the release's own.
+		const keptTitles = cell.have.filter((h) => cell.kept.includes(h.trackId)).map((h) => h.title);
+		const clashes = chosen.some((o, j) => j !== i && o.cell === cell && names[j] === names[i]) || keptTitles.includes(names[i]!);
+		const own = distinctTrackName(c);
+		const twin = chosen.some((o, j) => j !== i && o.cell === cell && distinctTrackName(o.c) === own);
+		const trackName = !clashes ? names[i]! : twin ? `${own} (${formatName(c)})` : own;
 		return {
 			...c,
 			language: sanitizeLanguageTag(c.language, `${basename(c.sourcePath)} track ${c.trackId}`),
@@ -368,6 +391,20 @@ export function planReleaseSubtitles(target: RepairInspectionFile, sources: Repa
 		];
 	});
 	return { targetPath: target.path, cells: ordered, additions, removals, retags };
+}
+
+/** The release's own track name, or its credit and format when it has none. */
+function distinctTrackName(c: Pick<ReleaseCandidate, "title" | "credit" | "codecId" | "codec">): string {
+	return c.title.trim() || [c.credit, formatName(c)].filter(Boolean).join(" ");
+}
+
+function formatName(c: Pick<ReleaseCandidate, "codecId" | "codec">): string {
+	const id = c.codecId.toUpperCase();
+	if (id === "S_TEXT/ASS" || id === "S_TEXT/SSA") return "ASS";
+	if (id === "S_TEXT/UTF8") return "SRT";
+	if (id === "S_HDMV/PGS") return "PGS";
+	if (id === "S_VOBSUB") return "VobSub";
+	return c.codec;
 }
 
 export interface ReleaseColumn {
@@ -409,7 +446,8 @@ export function releaseGrid(rows: ReleaseRow[], languagePriority: string[] = [])
 			return {
 				...row,
 				cells: columns.map(
-					(col) => byKey.get(col.key) ?? { key: col.key, language: col.language, kind: col.kind, have: [], candidates: [], action: "missing" },
+					(col) =>
+						byKey.get(col.key) ?? { key: col.key, language: col.language, kind: col.kind, have: [], candidates: [], action: "missing", chosen: [], kept: [] },
 				),
 			};
 		}),

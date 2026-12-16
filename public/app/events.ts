@@ -222,6 +222,7 @@ import {
 	handleReleaseSubsMappingChange,
 	handleReleaseSubsMappingToggle,
 	handleReleaseSubsOptionChange,
+	handleReleaseSubsSeveralChange,
 	handleReleaseSubsSourcesClick,
 	handleReleaseSubsSourcesInput,
 	handleReleaseSubsSourcesChange,
@@ -370,6 +371,7 @@ export function initEventListeners() {
 	byId("release-subs-sources").addEventListener("change", handleReleaseSubsSourcesChange);
 	byId("release-subs-preferred").addEventListener("input", handleReleaseSubsOptionChange);
 	byId("release-subs-replace").addEventListener("change", handleReleaseSubsOptionChange);
+	byId("release-subs-several").addEventListener("change", handleReleaseSubsSeveralChange);
 	byId("release-subs-scan-btn").addEventListener("click", () => scanReleaseSubs());
 	byId("release-subs-mapping").addEventListener("change", handleReleaseSubsMappingChange);
 	byId("release-subs-mapping").addEventListener("toggle", handleReleaseSubsMappingToggle, true);

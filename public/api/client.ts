@@ -32,6 +32,7 @@ import type {
 	ReleaseScan,
 	ReleaseTrackMapping,
 	ReleaseAudioChoice,
+	ReleaseSubsChoice,
 	ReleaseAudioMapping,
 	ReleaseAudioScan,
 	AudioTracksScan,
@@ -309,7 +310,7 @@ export async function fetchReleaseCheck(options: { targetPath: string; sourcePat
 }
 
 export async function createReleaseSubtitleJobs(options: {
-	rows: { targetPath: string; sourcePaths: string[]; choices: Record<string, { sourcePath: string; trackId: number } | null> }[];
+	rows: { targetPath: string; sourcePaths: string[]; choices: Record<string, ReleaseSubsChoice | null> }[];
 	replaceTarget: boolean;
 	preferredSources: string[];
 	mappings: ReleaseTrackMapping[];

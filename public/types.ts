@@ -666,8 +666,13 @@ export interface ReleaseCell {
 	have: { trackId: number; title: string; language: string; preferredRank: number }[];
 	candidates: ReleaseCandidate[];
 	action: ReleaseCellAction;
-	chosen?: ReleaseCandidate;
+	chosen: ReleaseCandidate[];
+	kept: number[];
 }
+
+export type ReleaseSubsPick = { sourcePath: string; trackId: number };
+/** One track for the cell, or with more than one track per language and type, every track to add and the encode's own tracks to keep. */
+export type ReleaseSubsChoice = ReleaseSubsPick | { tracks: ReleaseSubsPick[]; keep: number[] };
 
 export interface ReleaseColumn {
 	key: string;

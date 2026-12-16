@@ -1,4 +1,4 @@
-import type { ReleaseCandidate, ReleaseCell, ReleaseCheck, ReleaseRow, ReleaseScan, ReleaseTrackMapping } from "../types";
+import type { ReleaseCandidate, ReleaseCell, ReleaseCheck, ReleaseRow, ReleaseScan, ReleaseSubsChoice, ReleaseTrackMapping } from "../types";
 import { createReleaseSubtitleJobs, fetchReleaseScan, fetchReleaseCheck } from "../api/client";
 import { buttonById, byId, inputById } from "../shared/dom";
 import { errorMessage } from "../shared/errors";
@@ -28,6 +28,8 @@ let releaseDirs: Array<{ path: string; offset: string; file?: boolean }> = [];
 let scan: ReleaseScan | null = null;
 /** What each cell takes, by episode then column: a candidate's id, or "" to leave the cell as the encode has it. */
 let selections = new Map<string, Map<string, string>>();
+/** With more than one track per language and type: by episode then column, the candidates to add and the encode's own tracks to keep. */
+let picks = new Map<string, Map<string, { add: string[]; keep: number[] }>>();
 /** Columns turned off, which no episode takes. */
 let excluded = new Set<string>();
 let checks = new Map<string, { loading: boolean; results?: ReleaseCheck[]; error?: string }>();
@@ -139,7 +141,25 @@ function codecShort(c: ReleaseCandidate): string {
 
 function selectionOf(row: ReleaseRow, cell: ReleaseCell): string {
 	if (excluded.has(cell.key)) return "";
-	return selections.get(row.targetPath)?.get(cell.key) ?? (cell.chosen ? candidateId(cell.chosen) : "");
+	return selections.get(row.targetPath)?.get(cell.key) ?? (cell.chosen[0] ? candidateId(cell.chosen[0]) : "");
+}
+
+const severalPerLanguage = (): boolean => inputById("release-subs-several").checked;
+
+/** What a cell takes with more than one track per language and type, starting from what one track would take. */
+function picksOf(row: ReleaseRow, cell: ReleaseCell): { add: string[]; keep: number[] } {
+	const all = cell.have.map((h) => h.trackId);
+	if (excluded.has(cell.key)) return { add: [], keep: all };
+	const stored = picks.get(row.targetPath)?.get(cell.key);
+	if (stored) return stored;
+	const selected = selectionOf(row, cell);
+	return { add: selected ? [selected] : [], keep: selected ? (selections.get(row.targetPath)?.has(cell.key) ? [] : cell.kept) : all };
+}
+
+function candidateLabel(c: ReleaseCandidate): string {
+	const source = c.credit ?? fileName(c.sourcePath);
+	const trackTitle = c.title.trim() && c.title.trim().toLowerCase() !== source.toLowerCase() ? c.title.trim() : "";
+	return [source, trackTitle, codecShort(c)].filter(Boolean).join(" · ");
 }
 
 function cellState(cell: ReleaseCell, selected: string): "missing" | "have" | "add" | "replace" | "skip" {
@@ -157,12 +177,11 @@ function renderCell(row: ReleaseRow, rowIndex: number, cell: ReleaseCell): strin
 			? `<td class="release-cell is-have" title="${escapeHtml(haveTitles)}">✓</td>`
 			: '<td class="release-cell is-missing" title="No file has it">—</td>';
 	}
+	if (severalPerLanguage()) return renderPicksCell(row, rowIndex, cell, haveTitles);
 	const options = [
 		`<option value="" ${selected ? "" : "selected"}>${cell.have.length ? "✓ Keep" : "Don't add"}</option>`,
 		...cell.candidates.map((c) => {
-			const source = c.credit ?? fileName(c.sourcePath);
-			const trackTitle = c.title.trim() && c.title.trim().toLowerCase() !== source.toLowerCase() ? c.title.trim() : "";
-			const label = `${cell.have.length ? "Replace with " : ""}${[source, trackTitle, codecShort(c)].filter(Boolean).join(" · ")}`;
+			const label = `${cell.have.length ? "Replace with " : ""}${candidateLabel(c)}`;
 			const id = candidateId(c);
 			return `<option value="${escapeHtml(id)}" ${id === selected ? "selected" : ""} title="${escapeHtml(`${c.title || "Untitled"}\n${fileName(c.sourcePath)}`)}">${escapeHtml(label)}</option>`;
 		}),
@@ -173,6 +192,24 @@ function renderCell(row: ReleaseRow, rowIndex: number, cell: ReleaseCell): strin
 	return `<td class="release-cell is-${state}" title="${escapeHtml(title)}">
 		<select class="select-input release-cell-select" data-release-row="${rowIndex}" data-release-key="${escapeHtml(cell.key)}" ${excluded.has(cell.key) ? "disabled" : ""}>${options}</select>
 	</td>`;
+}
+
+/** A tick for each track of the encode to keep and each release track to add. */
+function renderPicksCell(row: ReleaseRow, rowIndex: number, cell: ReleaseCell, haveTitles: string): string {
+	const { add, keep } = picksOf(row, cell);
+	const off = excluded.has(cell.key);
+	const state = !add.length ? (cell.have.length ? "have" : "skip") : keep.length < cell.have.length ? "replace" : "add";
+	const attrs = `data-release-picks-row="${rowIndex}" data-release-key="${escapeHtml(cell.key)}"`;
+	const own = cell.have.map((h) => {
+		// Without a track to add nothing changes, so the encode's own tracks stay.
+		return `<label class="release-cell-pick" title="${add.length ? "Keep this track of the encode" : "Tick a release track to replace this one"}"><input type="checkbox" ${attrs} data-release-keep="${h.trackId}" ${!add.length || keep.includes(h.trackId) ? "checked" : ""} ${off || !add.length ? "disabled" : ""}> <span>Keep ${escapeHtml(h.title || "Untitled")}</span></label>`;
+	});
+	const added = cell.candidates.map((c) => {
+		const id = candidateId(c);
+		return `<label class="release-cell-pick" title="${escapeHtml(`${c.title || "Untitled"}\n${fileName(c.sourcePath)}`)}"><input type="checkbox" ${attrs} data-release-add="${escapeHtml(id)}" ${add.includes(id) ? "checked" : ""} ${off ? "disabled" : ""}> <span>${escapeHtml(candidateLabel(c))}</span></label>`;
+	});
+	const title = cell.have.length ? `The encode has: ${haveTitles}` : `${cell.candidates.length} release track${cell.candidates.length === 1 ? "" : "s"}`;
+	return `<td class="release-cell is-${state}" title="${escapeHtml(title)}"><div class="release-cell-picks">${[...own, ...added].join("")}</div></td>`;
 }
 
 function renderCheck(row: ReleaseRow): string {
@@ -216,10 +253,17 @@ function plannedRows() {
 	return scan.rows
 		.filter((row) => row.sources.length)
 		.map((row) => {
-			const choices: Record<string, { sourcePath: string; trackId: number } | null> = {};
+			const choices: Record<string, ReleaseSubsChoice | null> = {};
 			let changes = row.retags?.length ?? 0;
 			for (const cell of row.cells) {
 				if (!cell.candidates.length) continue;
+				if (severalPerLanguage()) {
+					const { add, keep } = picksOf(row, cell);
+					const tracks = cell.candidates.filter((c) => add.includes(candidateId(c))).map((c) => ({ sourcePath: c.sourcePath, trackId: c.trackId }));
+					choices[cell.key] = tracks.length ? { tracks, keep } : null;
+					changes += tracks.length;
+					continue;
+				}
 				const selected = selectionOf(row, cell);
 				const picked = selected ? cell.candidates.find((c) => candidateId(c) === selected) : undefined;
 				choices[cell.key] = picked ? { sourcePath: picked.sourcePath, trackId: picked.trackId } : null;
@@ -425,6 +469,11 @@ export function handleReleaseSubsSourcesChange(event: Event): void {
 	void scanReleaseSubs(true);
 }
 
+/** Switching between one and several tracks per language only changes how the grid offers them. */
+export function handleReleaseSubsSeveralChange(): void {
+	renderGrid();
+}
+
 export function handleReleaseSubsOptionChange(): void {
 	renderGrid();
 }
@@ -453,8 +502,18 @@ export async function scanReleaseSubs(keep = false): Promise<void> {
 					if (value && !cell?.candidates.some((c) => candidateId(c) === value)) byKey.delete(key);
 				}
 			}
+			for (const row of scan.rows) {
+				const byKey = picks.get(row.targetPath);
+				if (!byKey) continue;
+				for (const [key, value] of byKey) {
+					const cell = row.cells.find((c) => c.key === key);
+					value.add = value.add.filter((id) => cell?.candidates.some((c) => candidateId(c) === id));
+					value.keep = value.keep.filter((id) => cell?.have.some((h) => h.trackId === id));
+				}
+			}
 		} else {
 			selections = new Map();
+			picks = new Map();
 			excluded = new Set();
 			checks = new Map();
 			lastPick = null;
@@ -489,6 +548,21 @@ export function handleReleaseSubsGridChange(event: Event): void {
 		const { paths, pick } = pickRelease(view, row, Number(element.dataset.releaseSourceIndex), element.value);
 		lastPick = pick;
 		setChosenReleases(row.targetPath, paths);
+		return;
+	}
+	if (element instanceof HTMLInputElement && element.dataset.releasePicksRow !== undefined) {
+		const row = scan.rows[Number(element.dataset.releasePicksRow)];
+		const cell = row?.cells.find((c) => c.key === element.dataset.releaseKey);
+		if (!row || !cell) return;
+		const current = picksOf(row, cell);
+		const next = { add: [...current.add], keep: [...current.keep] };
+		const toggle = <T>(list: T[], value: T) => (element.checked ? [...list.filter((v) => v !== value), value] : list.filter((v) => v !== value));
+		if (element.dataset.releaseAdd !== undefined) next.add = toggle(next.add, element.dataset.releaseAdd);
+		if (element.dataset.releaseKeep !== undefined) next.keep = toggle(next.keep, Number(element.dataset.releaseKeep));
+		let byKey = picks.get(row.targetPath);
+		if (!byKey) picks.set(row.targetPath, (byKey = new Map()));
+		byKey.set(cell.key, next);
+		renderGrid();
 		return;
 	}
 	if (!(element instanceof HTMLSelectElement) || element.dataset.releaseRow === undefined) return;

@@ -23,6 +23,7 @@ import { resolveAllowedDirectory, resolveAllowedMkv } from "./repair";
 const MAX_FILES = 500;
 const MAX_SOURCE_DIRS = 10;
 const MAX_ROW_SOURCES = 10;
+const MAX_CELL_TRACKS = 8;
 
 const MAPPING_KINDS = new Set(["full", "honorifics", "sdh", "forced", "ignore"]);
 
@@ -71,12 +72,22 @@ function resolveChoices(raw: unknown, sources: string[], config: AppConfig): Non
 			out[key] = null;
 			continue;
 		}
-		const choice = value as { sourcePath?: unknown; trackId?: unknown };
-		const sourcePath = resolveAllowedMkv(choice?.sourcePath, config, "Release");
-		const trackId = Number(choice?.trackId);
-		if (!sources.includes(sourcePath) || !Number.isInteger(trackId) || trackId < 0)
-			throw new Error(`The choice for ${key} names a release the episode was not paired with`);
-		out[key] = { sourcePath, trackId };
+		const pick = (raw: unknown) => {
+			const choice = raw as { sourcePath?: unknown; trackId?: unknown };
+			const sourcePath = resolveAllowedMkv(choice?.sourcePath, config, "Release");
+			const trackId = Number(choice?.trackId);
+			if (!sources.includes(sourcePath) || !Number.isInteger(trackId) || trackId < 0)
+				throw new Error(`The choice for ${key} names a release the episode was not paired with`);
+			return { sourcePath, trackId };
+		};
+		const several = value as { tracks?: unknown; keep?: unknown };
+		if (several && typeof several === "object" && "tracks" in several) {
+			if (!Array.isArray(several.tracks) || several.tracks.length > MAX_CELL_TRACKS || !Array.isArray(several.keep) || several.keep.length > MAX_CELL_TRACKS)
+				throw new Error(`Invalid subtitle choice ${key.slice(0, 40)}`);
+			const keep = several.keep.map(Number);
+			if (keep.some((id) => !Number.isInteger(id) || id < 0)) throw new Error(`Invalid subtitle choice ${key.slice(0, 40)}`);
+			out[key] = { tracks: several.tracks.map(pick), keep };
+		} else out[key] = pick(value);
 	}
 	return out;
 }

@@ -217,6 +217,56 @@ describe("planReleaseSubtitles", () => {
 		expect(chosen.additions.some((a) => a.key === "it:full")).toBe(false);
 	});
 
+	it("adds several tracks of one language and type, keeping the encode's ticked tracks", () => {
+		const nf = file("/nf/Show.S01E01.1080p.NF.WEB-DL.mkv", [sub("en", "English", "S_TEXT/UTF8")]);
+		const [cr, netflix] = [hare.subtitles[0]!, nf.subtitles[0]!];
+		const own = target.subtitles[0]!.id;
+		const tracks = [
+			{ sourcePath: hare.path, trackId: cr.id },
+			{ sourcePath: nf.path, trackId: netflix.id },
+		];
+		const both = planReleaseSubtitles(target, [hare, nf], { ...options, choices: { "en:full": { tracks, keep: [own] } } });
+		const cell = both.cells.find((c) => c.key === "en:full")!;
+		expect(cell.action).toBe("add");
+		expect(cell.kept).toEqual([own]);
+		expect(both.removals).toEqual([]);
+		expect(both.additions.filter((a) => a.key === "en:full").map((a) => a.trackName)).toEqual(["Full Subtitles [CR]", "Full Subtitles [NF]"]);
+		const repair = buildReleaseRepairPlan(target, both, { replaceTarget: true, languagePriority: ["eng"], formatPriority: "text-first", compression: "none" })!;
+		expect(repair.tracks.filter((t) => t.language === "en").map((t) => [t.source, t.title])).toEqual([
+			["target", "Full Subtitles [CrappySubs]"],
+			["source", "Full Subtitles [CR]"],
+			["source", "Full Subtitles [NF]"],
+			["target", "Signs & Songs [CrappySubs]"],
+		]);
+
+		const instead = planReleaseSubtitles(target, [hare, nf], { ...options, choices: { "en:full": { tracks, keep: [] } } });
+		expect(instead.cells.find((c) => c.key === "en:full")!.action).toBe("replace");
+		expect(instead.removals).toEqual([own]);
+
+		const none = planReleaseSubtitles(target, [hare, nf], { ...options, choices: { "en:full": { tracks: [], keep: [] } } });
+		expect(none.cells.find((c) => c.key === "en:full")!.action).toBe("keep");
+		expect(none.removals).toEqual([]);
+	});
+
+	it("names tracks that share a language and type apart when their usual names match", () => {
+		const bd = file("/bd/[Group] Show Name 01.mkv", [
+			sub("eng", "Dialogue [Group]"),
+			sub("eng", "Dialogue + Songs [Group]"),
+			sub("eng", "English", "S_TEXT/UTF8"),
+		]);
+		const encode = file("/enc/Show Name 01.mkv", [sub("eng", "Full Subtitles [Group]")]);
+		const tracks = bd.subtitles.map((t) => ({ sourcePath: bd.path, trackId: t.id }));
+		const plan = planReleaseSubtitles(encode, [bd], { ...options, choices: { "en:full": { tracks, keep: [encode.subtitles[0]!.id] } } });
+		expect(plan.additions.map((a) => a.trackName)).toEqual(["Dialogue [Group]", "Dialogue + Songs [Group]", "English"]);
+		const twins = file("/bd/[Group] Show Name 02.mkv", [sub("eng", "English"), sub("eng", "English", "S_TEXT/UTF8")]);
+		const same = planReleaseSubtitles(file("/enc/x.mkv", []), [twins], {
+			...options,
+			choices: { "en:full": { tracks: twins.subtitles.map((t) => ({ sourcePath: twins.path, trackId: t.id })), keep: [] } },
+		});
+		expect(same.additions.map((a) => a.trackName)).toEqual(["English (ASS)", "English (SRT)"]);
+		expect(same.additions.filter((a) => a.isDefault)).toHaveLength(1);
+	});
+
 	it("reads the variant from the title when the tag is bare", () => {
 		const newGate = file("/sankyuu/[SanKyuu] The New Gate - 01 [WEB 1080p AV1 AAC] [002F0254].mkv", [
 			sub("spa", "Spanish(Latin_America)"),
