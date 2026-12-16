@@ -11,7 +11,9 @@ import {
 	planAudioSegments,
 	planReleaseAudio,
 	releaseAudioDefaults,
+	releaseAudioTrackSummaries,
 	runReleaseAudioJob,
+	sanitizeAudioMappings,
 	scanReleaseAudio,
 	syncedAudioArgs,
 	type ReleaseAudioFile,
@@ -106,6 +108,88 @@ describe("planReleaseAudio", () => {
 	it("names commentary the way an encode does when renaming", () => {
 		const renamed = planReleaseAudio(target, [bd], { ...options, renameTracks: true });
 		expect(renamed.additions.map((a) => a.trackName)).toEqual(["", "Commentary"]);
+	});
+
+	it("adds several tracks of one language when ticked, and names them by the release so they tell apart", () => {
+		const usabd = file("/bd/[Group] Show 01 [BD].mkv", [
+			audio("ja", "FLAC", 6, { title: "Japanese 5.1 (USABD)" }),
+			audio("en", "FLAC", 6, { title: "ADV Dub 5.1 (USABD)" }),
+			audio("en", "FLAC", 6, { title: "VSI Dub 5.1 (USABD)" }),
+		]);
+		const tracks = usabd.audio.slice(1).map((t) => ({ sourcePath: usabd.path, trackId: t.id }));
+		const both = planReleaseAudio(target, [usabd], { ...options, renameTracks: true, choices: { "en:main": { tracks, keep: [] } } });
+		expect(both.additions.map((a) => [a.key, a.trackName, a.replaces])).toEqual([
+			["en:main", "ADV Dub 5.1 (USABD)", []],
+			["en:main", "VSI Dub 5.1 (USABD)", []],
+		]);
+		expect(both.cells.find((c) => c.key === "en:main")!.action).toBe("add");
+		const one = planReleaseAudio(target, [usabd], { ...options, renameTracks: true, choices: { "en:main": { tracks: tracks.slice(0, 1), keep: [] } } });
+		expect(one.additions.map((a) => a.trackName)).toEqual([""]);
+
+		// Next to a track the video keeps, the added one keeps its name too. Unticked tracks of the video are replaced.
+		const own = target.audio[0]!.id;
+		const ja = { sourcePath: usabd.path, trackId: usabd.audio[0]!.id };
+		const beside = planReleaseAudio(target, [usabd], {
+			...options,
+			renameTracks: true,
+			choices: { "ja:main": { tracks: [ja], keep: [own] }, "en:main": null },
+		});
+		expect(beside.additions.map((a) => [a.trackName, a.replaces])).toEqual([["Japanese 5.1 (USABD)", []]]);
+		const instead = planReleaseAudio(target, [usabd], { ...options, renameTracks: true, choices: { "ja:main": { tracks: [ja], keep: [] }, "en:main": null } });
+		expect(instead.additions.map((a) => [a.trackName, a.replaces])).toEqual([["", [own]]]);
+		expect(instead.cells.find((c) => c.key === "ja:main")!.action).toBe("replace");
+	});
+
+	it("moves mapped tracks to the language and kind the user sets, and retags the video's own", () => {
+		const mislabelled = file("/bd/[Group] Show 01 [BD].mkv", [
+			audio("ja", "FLAC", 6, { title: "English 5.1" }),
+			audio("en", "FLAC", 2, { title: "Notes" }),
+			audio("en", "AC-3", 2, { title: "Extra" }),
+		]);
+		const video = file("/enc/Show - S01E01 [AV1]-Rabbit.mkv", [audio("en", "Opus", 2, { title: "" })]);
+		const mapped = planReleaseAudio(video, [mislabelled], {
+			...options,
+			autoKinds: ["main", "commentary"],
+			mappings: [
+				{ language: "ja", title: "English 5.1", as: "en" },
+				{ language: "en", title: "Notes", kind: "commentary" },
+				{ language: "en", title: "Extra", kind: "ignore" },
+				{ language: "en", title: "", as: "ja" },
+			],
+		});
+		const cell = (key: string) => mapped.cells.find((c) => c.key === key);
+		expect(cell("ja:main")!.have.map((h) => [h.trackId, h.language])).toEqual([[video.audio[0]!.id, "ja"]]);
+		expect(cell("en:main")!.candidates.map((c) => [c.trackId, c.language])).toEqual([[mislabelled.audio[0]!.id, "en"]]);
+		expect(cell("en:commentary")!.candidates.map((c) => c.trackId)).toEqual([mislabelled.audio[1]!.id]);
+		expect(mapped.cells.flatMap((c) => c.candidates).some((c) => c.trackId === mislabelled.audio[2]!.id)).toBe(false);
+		expect(mapped.additions.map((a) => [a.key, a.language])).toEqual([
+			["en:main", "en"],
+			["en:commentary", "en"],
+		]);
+		expect(mapped.retags).toEqual([video.audio[0]!.id]);
+
+		// A retag alone is a job of its own, with no release to read.
+		const retagOnly = planReleaseAudio(video, [], { ...options, mappings: [{ language: "en", title: "", as: "ja" }] });
+		const job = buildReleaseAudioPlan(retagOnly, true, false, [{ language: "en", title: "", as: "ja" }])!;
+		expect([job.sources, job.additions, job.mappings]).toEqual([[], [], [{ language: "en", title: "", as: "ja" }]]);
+		expect(buildReleaseAudioPlan(planReleaseAudio(video, [], options), true)).toBeNull();
+
+		expect(
+			sanitizeAudioMappings([
+				{ language: "en", title: "", kind: "main" },
+				{ language: "en", title: "x" },
+			]),
+		).toEqual([{ language: "en", title: "", kind: "main" }]);
+		expect(() => sanitizeAudioMappings([{ language: "en", title: "", kind: "full" }])).toThrow("Invalid audio track type");
+		expect(() => sanitizeAudioMappings([{ language: "en", title: "", as: "en us" }])).toThrow("Invalid language tag");
+
+		const summaries = releaseAudioTrackSummaries([video], [mislabelled]);
+		expect(summaries.map((t) => [t.language, t.title, t.videos, t.releases])).toEqual([
+			["en", "", 1, 0],
+			["en", "Extra", 0, 1],
+			["en", "Notes", 0, 1],
+			["ja", "English 5.1", 0, 1],
+		]);
 	});
 
 	it("follows the encode settings for what to add", () => {
@@ -258,6 +342,53 @@ describe("buildReleaseAudioMkvmergeArgs", () => {
 		expect(flag("--track-name", 1)).toBe("1:");
 		expect(args.indexOf("--track-name")).toBeLessThan(args.indexOf("/v/target.mkv"));
 	});
+
+	it("retags the video's own tracks the mappings change", () => {
+		const args = buildReleaseAudioMkvmergeArgs({
+			outputPath: "/v/out.mkv",
+			plan: {
+				...plan,
+				mappings: [
+					{ language: "fre", title: "", as: "ja" },
+					{ language: "jpn", title: "", kind: "commentary" },
+				],
+			},
+			target: identified,
+			prepared: [{ addition: addition(1, 4, "en") }],
+			languagePriority: ["jpn", "eng", "*"],
+		});
+		const flag = (option: string, id: number) => args.find((a, i) => args[i - 1] === option && a.startsWith(`${id}:`));
+		expect(flag("--language", 2)).toBe("2:ja");
+		expect(flag("--language", 1)).toBeUndefined();
+		expect([flag("--commentary-flag", 1), flag("--visual-impaired-flag", 1)]).toEqual(["1:1", "1:0"]);
+		expect(flag("--commentary-flag", 2)).toBeUndefined();
+		expect(args.indexOf("2:ja")).toBeLessThan(args.indexOf("/v/target.mkv"));
+	});
+
+	it("keeps the names of the video's tracks that share a language with an added one", () => {
+		const settings = { ...getDefaultJobSettings(), audioLanguagePriority: ["jpn", "eng", "*"] };
+		const named: MkvIdentification = {
+			tracks: [
+				{ id: 0, type: "video", codec: "AV1", properties: {} },
+				{ id: 1, type: "audio", codec: "Opus", properties: { language: "jpn", track_name: "Japanese 5.1 (USABD)" } },
+				{ id: 2, type: "audio", codec: "Opus", properties: { language: "eng", track_name: "ADV Dub 5.1 (USABD)" } },
+			],
+		};
+		const vsi = { ...addition(0, 3, "en"), trackName: "VSI Dub 5.1 (USABD)" };
+		const args = buildReleaseAudioMkvmergeArgs({
+			outputPath: "/v/out.mkv",
+			plan,
+			target: named,
+			prepared: [{ addition: vsi, sourceTitle: "VSI Dub 5.1 (USABD)", channels: 6 }],
+			languagePriority: settings.audioLanguagePriority,
+			settings,
+		});
+		const flag = (option: string, id: number) => args.find((a, i) => args[i - 1] === option && a.startsWith(`${id}:`));
+		expect(flag("--track-name", 1)).toBe("1:");
+		expect(flag("--track-name", 2)).toBe("2:ADV Dub 5.1 (USABD)");
+		expect(flag("--track-name", 3)).toBe("3:VSI Dub 5.1 (USABD)");
+		expect([flag("--default-track-flag", 2), flag("--default-track-flag", 3)]).toEqual(["2:1", "3:0"]);
+	});
 });
 
 (hasReleaseTools ? describe : describe.skip)("adding audio from another release", () => {
@@ -324,6 +455,70 @@ describe("buildReleaseAudioMkvmergeArgs", () => {
 		await runReleaseAudioJob(job, config, (partial) => Object.assign(job, partial));
 		return job;
 	}
+
+	it("syncs a release by the languages its tracks are mapped to, when its tags are swapped", async () => {
+		const targetPath = await makeTarget(undefined, "swapped-target");
+		const lead = speechLike(3, 31);
+		const wav = join(root, "swapped.wav");
+		const dubWav = join(root, "swapped.dub.wav");
+		writeWav(wav, lead, speech);
+		writeWav(dubWav, speechLike(123, 32));
+		const av = join(root, "swapped-av.mkv");
+		await makeAvMkv(av, wav, (lead.length + speech.length) / RATE);
+		const source = join(root, "swapped.mkv");
+		// The Japanese track is tagged English and the dub Japanese, so the release would be synced by the dub.
+		await command(["mkvmerge", "-q", "-o", source, "--language", "1:en", av, "--language", "0:ja", "--track-name", "0:Dub", dubWav]);
+		const run = async (id: string, mappings?: ReleaseAudioPlan["mappings"]) => {
+			const plan: ReleaseAudioPlan = {
+				targetPath,
+				sources: [source],
+				replaceTarget: false,
+				additions: [
+					{
+						sourceIndex: 0,
+						trackId: 2,
+						language: "en",
+						trackName: "Dub",
+						isOriginal: false,
+						isCommentary: false,
+						isVisualImpaired: false,
+						isHearingImpaired: false,
+						replaces: [],
+					},
+				],
+				...(mappings ? { mappings } : {}),
+			};
+			const job = { id, kind: "audio", audioPlan: plan, settings: getDefaultJobSettings(), status: "queued", steps: [] } as unknown as Job;
+			const config = { tempDir: join(root, "tmp") } as AppConfig;
+			mkdirSync(config.tempDir, { recursive: true });
+			await runReleaseAudioJob(job, config, (partial) => Object.assign(job, partial));
+			return job;
+		};
+		expect((await run("swapped-1")).error).toContain("Left out");
+		const job = await run("swapped-2", [
+			{ language: "en", title: "", as: "ja" },
+			{ language: "ja", title: "Dub", as: "en" },
+		]);
+		expect(job.error).toBeUndefined();
+		expect(job.steps[1]!.detail).toContain("Moving by");
+		const audio = (await identifyMatroska(job.outputFilename!)).tracks!.filter((t) => t.type === "audio");
+		expect(audio.map((t) => [t.properties.language, t.properties.track_name ?? ""])).toEqual([
+			["jpn", ""],
+			["eng", "Dub"],
+		]);
+	}, 120_000);
+
+	it("fixes the language tag of the video's own track without a release", async () => {
+		const targetPath = await makeTarget(undefined, "retag-target");
+		const plan: ReleaseAudioPlan = { targetPath, sources: [], additions: [], replaceTarget: true, mappings: [{ language: "ja", title: "", as: "de" }] };
+		const job = { id: "retag", kind: "audio", audioPlan: plan, settings: getDefaultJobSettings(), status: "queued", steps: [] } as unknown as Job;
+		const config = { tempDir: join(root, "tmp") } as AppConfig;
+		mkdirSync(config.tempDir, { recursive: true });
+		await runReleaseAudioJob(job, config, (partial) => Object.assign(job, partial));
+		expect(job.error).toBeUndefined();
+		const audio = (await identifyMatroska(targetPath)).tracks!.filter((t) => t.type === "audio");
+		expect(audio.map((t) => [t.properties.language, t.properties.language_ietf])).toEqual([["ger", "de"]]);
+	}, 120_000);
 
 	it("applies the audio settings to the result while keeping the codecs when audio is copied", async () => {
 		const targetPath = await makeTarget();

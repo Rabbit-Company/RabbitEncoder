@@ -6093,6 +6093,33 @@ a.btn {
 	text-overflow: ellipsis;
 }
 
+.release-cell-picks {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	width: 260px;
+	text-align: left;
+}
+
+.release-cell-pick {
+	display: flex;
+	align-items: flex-start;
+	gap: 6px;
+	font-size: 0.74rem;
+	line-height: 1.3;
+	color: var(--text-1);
+	cursor: pointer;
+}
+
+.release-cell-pick input {
+	flex: none;
+	margin: 2px 0 0;
+}
+
+.release-cell-pick span {
+	overflow-wrap: anywhere;
+}
+
 .release-cell.is-have {
 	color: var(--green);
 }

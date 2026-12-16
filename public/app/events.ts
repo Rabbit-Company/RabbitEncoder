@@ -238,6 +238,9 @@ import {
 	closeReleaseAudioIfOutside,
 	handleReleaseAudioGridChange,
 	handleReleaseAudioGridClick,
+	handleReleaseAudioMappingChange,
+	handleReleaseAudioMappingToggle,
+	handleReleaseAudioSeveralChange,
 	handleReleaseAudioSourcesClick,
 	handleReleaseAudioSourcesInput,
 	handleReleaseAudioSourcesChange,
@@ -388,6 +391,9 @@ export function initEventListeners() {
 	byId("release-audio-grid").addEventListener("change", handleReleaseAudioGridChange);
 	byId("release-audio-grid").addEventListener("click", handleReleaseAudioGridClick);
 	byId("release-audio-queue-btn").addEventListener("click", queueReleaseAudio);
+	byId("release-audio-several").addEventListener("change", handleReleaseAudioSeveralChange);
+	byId("release-audio-mapping").addEventListener("change", handleReleaseAudioMappingChange);
+	byId("release-audio-mapping").addEventListener("toggle", handleReleaseAudioMappingToggle, true);
 	byId("open-audio-tracks-btn").addEventListener("click", openAudioTracks);
 	byId("close-audio-tracks-btn").addEventListener("click", closeAudioTracks);
 	byId("audio-tracks-cancel-btn").addEventListener("click", closeAudioTracks);

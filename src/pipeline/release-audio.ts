@@ -12,11 +12,19 @@ import type {
 	JobStep,
 	ProbeResult,
 	ReleaseAudioAddition,
+	ReleaseAudioMapping,
 	ReleaseAudioPlan,
 } from "../core/types";
 import { IDENTITY_MAP, mergeIntervals, type Interval, type TimeMap } from "../subsearch/cues";
 import { alignReleaseFiles } from "../sync/release-align";
-import { buildAudioTrackName, buildLangTier, detectAudioTrackType, sanitizeLanguageTag, type AudioDetectOptions } from "../tracks/tracks";
+import {
+	buildAudioTrackName,
+	buildLangTier,
+	detectAudioTrackType,
+	normalizeLanguageGroup,
+	sanitizeLanguageTag,
+	type AudioDetectOptions,
+} from "../tracks/tracks";
 import {
 	audioDefaults,
 	audioDetectOptions,
@@ -148,9 +156,36 @@ export interface ReleaseAudioOptions {
 	autoKinds: AudioTrackType[];
 	/** Which titles mark commentary, audio description and karaoke, as the settings detect them. */
 	detect?: AudioDetectOptions;
-	/** Chosen by hand: a source track per key, or null to leave the key alone. */
-	choices?: Record<string, { sourcePath: string; trackId: number } | null>;
+	/** Chosen by hand: a source track per key, several with the video's own tracks to keep, or null to leave the key alone. */
+	choices?: Record<string, ReleaseAudioChoice | null>;
+	mappings?: ReleaseAudioMapping[];
 }
+
+export const audioMappingId = (language: string, title: string): string => `${language}\n${title}`;
+
+type AudioMappingIndex = Map<string, ReleaseAudioMapping>;
+
+function indexAudioMappings(mappings: ReleaseAudioMapping[] | undefined): AudioMappingIndex {
+	return new Map((mappings ?? []).map((m) => [audioMappingId(m.language, m.title), m]));
+}
+
+/** The language tag and kind of a track once the user's mapping applies, or null when the mapping leaves it out. */
+function mappedAudio(
+	track: Pick<ReleaseAudioTrack, "language" | "title" | "isCommentary" | "isVisualImpaired">,
+	mappings: AudioMappingIndex,
+	detect?: AudioDetectOptions,
+): { tag: string; kind: AudioTrackType; changed: boolean } | null {
+	const mapping = mappings.get(audioMappingId(track.language, track.title));
+	if (mapping?.kind === "ignore") return null;
+	const detected = releaseAudioKind(track, detect);
+	const tag = mapping?.as || track.language;
+	const kind = mapping?.kind ?? detected;
+	return { tag, kind, changed: tag !== track.language || kind !== detected };
+}
+
+export type ReleaseAudioPick = { sourcePath: string; trackId: number };
+/** One track for the key, or with more than one track per language, every track to add and the video's own tracks to keep. */
+export type ReleaseAudioChoice = ReleaseAudioPick | { tracks: ReleaseAudioPick[]; keep: number[] };
 
 /**
  * What the encode settings would keep, so the grid starts with the languages
@@ -204,7 +239,10 @@ export interface ReleaseAudioCell {
 	/** Source tracks of this language and kind, the best first. */
 	candidates: ReleaseAudioCandidate[];
 	action: ReleaseCellAction;
-	chosen?: ReleaseAudioCandidate;
+	/** The tracks to add, in the order chosen. */
+	chosen: ReleaseAudioCandidate[];
+	/** The video's own tracks that stay. */
+	kept: number[];
 }
 
 export interface ReleaseAudioPlanned extends ReleaseAudioCandidate {
@@ -219,13 +257,19 @@ export interface ReleaseAudioTargetPlan {
 	targetPath: string;
 	cells: ReleaseAudioCell[];
 	additions: ReleaseAudioPlanned[];
+	/** Tracks of the video whose language tag or kind a mapping changes. */
+	retags: number[];
 }
 
-function keyOf(track: ReleaseAudioTrack, detect?: AudioDetectOptions): { key: string; language: string; kind: AudioTrackType } | null {
-	const language = releaseLanguageKey(track.language);
-	if (!language) return null;
-	const kind = releaseAudioKind(track, detect);
-	return { key: `${language}:${kind}`, language, kind };
+function keyOf(
+	track: ReleaseAudioTrack,
+	mappings: AudioMappingIndex,
+	detect?: AudioDetectOptions,
+): { key: string; language: string; kind: AudioTrackType; tag: string; changed: boolean } | null {
+	const mapped = mappedAudio(track, mappings, detect);
+	const language = mapped && releaseLanguageKey(mapped.tag);
+	if (!mapped || !language) return null;
+	return { key: `${language}:${mapped.kind}`, language, kind: mapped.kind, tag: mapped.tag, changed: mapped.changed };
 }
 
 function orderCells<T extends { language: string; kind: AudioTrackType }>(cells: T[], priority: string[]): T[] {
@@ -248,26 +292,30 @@ function compareQuality(a: ReleaseAudioCandidate, b: ReleaseAudioCandidate, prio
  * the target has is only replaced by hand.
  */
 export function planReleaseAudio(target: ReleaseAudioFile, sources: ReleaseAudioFile[], options: ReleaseAudioOptions): ReleaseAudioTargetPlan {
+	const mappings = indexAudioMappings(options.mappings);
 	const cells = new Map<string, ReleaseAudioCell>();
 	const cellFor = (k: { key: string; language: string; kind: AudioTrackType }) => {
 		let cell = cells.get(k.key);
-		if (!cell) cells.set(k.key, (cell = { ...k, have: [], candidates: [], action: "missing" }));
+		if (!cell) cells.set(k.key, (cell = { key: k.key, language: k.language, kind: k.kind, have: [], candidates: [], action: "missing", chosen: [], kept: [] }));
 		return cell;
 	};
+	const retags: number[] = [];
 	for (const track of target.audio) {
-		const k = keyOf(track, options.detect);
-		if (k) cellFor(k).have.push({ trackId: track.id, title: track.title, language: track.language, format: audioFormatLabel(track) });
+		const k = keyOf(track, mappings, options.detect);
+		if (!k) continue;
+		if (k.changed) retags.push(track.id);
+		cellFor(k).have.push({ trackId: track.id, title: track.title, language: k.tag, format: audioFormatLabel(track) });
 	}
 	for (const source of sources) {
 		for (const track of source.audio) {
-			const k = keyOf(track, options.detect);
+			const k = keyOf(track, mappings, options.detect);
 			if (!k) continue;
 			cellFor(k).candidates.push({
 				sourcePath: source.path,
 				trackId: track.id,
 				codec: track.codec,
 				format: audioFormatLabel(track),
-				language: track.language,
+				language: k.tag,
 				title: track.title,
 				credit: releaseCredit(track.title, source.filename),
 				channels: track.channels,
@@ -287,34 +335,45 @@ export function planReleaseAudio(target: ReleaseAudioFile, sources: ReleaseAudio
 		);
 		const choice = options.choices?.[cell.key];
 		const auto = !cell.have.length && (!autoLanguages.size || autoLanguages.has(cell.language)) && options.autoKinds.includes(cell.kind);
-		const picked =
-			choice === null
-				? undefined
-				: choice
-					? cell.candidates.find((c) => c.sourcePath === choice.sourcePath && c.trackId === choice.trackId)
-					: auto
-						? cell.candidates[0]
-						: undefined;
-		if (!cell.have.length) cell.action = picked ? "add" : cell.candidates.length ? "skip" : "missing";
-		else cell.action = picked ? "replace" : "keep";
-		if (picked) cell.chosen = picked;
+		const find = (pick: ReleaseAudioPick) => cell.candidates.find((c) => c.sourcePath === pick.sourcePath && c.trackId === pick.trackId);
+		let picked: ReleaseAudioCandidate[];
+		// Picking one track replaces what the video has. Picking several keeps the video's tracks that are ticked.
+		let kept = cell.have.map((h) => h.trackId);
+		if (choice === null) picked = [];
+		else if (choice && "tracks" in choice) {
+			picked = [...new Set(choice.tracks.map(find).filter((c): c is ReleaseAudioCandidate => !!c))];
+			if (picked.length) kept = kept.filter((id) => choice.keep.includes(id));
+		} else if (choice) {
+			picked = [find(choice)].filter((c): c is ReleaseAudioCandidate => !!c);
+			if (picked.length) kept = [];
+		} else picked = auto && cell.candidates[0] ? [cell.candidates[0]] : [];
+		if (!cell.have.length) cell.action = picked.length ? "add" : cell.candidates.length ? "skip" : "missing";
+		else cell.action = !picked.length ? "keep" : kept.length === cell.have.length ? "add" : "replace";
+		cell.chosen = picked;
+		cell.kept = kept;
 	}
 
 	const ordered = orderCells([...cells.values()], options.languagePriority);
-	const additions = ordered
-		.filter((cell) => cell.chosen)
-		.map((cell): ReleaseAudioPlanned => {
-			const c = cell.chosen!;
-			return {
-				...c,
-				language: sanitizeLanguageTag(c.language, `${basename(c.sourcePath)} audio ${c.trackId}`),
-				key: cell.key,
-				kind: cell.kind,
-				trackName: options.renameTracks ? buildAudioTrackName(cell.kind, c.title) : c.title,
-				replaces: cell.action === "replace" ? cell.have.map((h) => h.trackId) : [],
-			};
-		});
-	return { targetPath: target.path, cells: ordered, additions };
+	const additions = ordered.flatMap((cell) => {
+		// Tracks that share a language and kind only tell apart by their names, so they keep the release's.
+		const shared = cell.chosen.length + cell.kept.length > 1;
+		return cell.chosen.map((c): ReleaseAudioPlanned => ({
+			...c,
+			language: sanitizeLanguageTag(c.language, `${basename(c.sourcePath)} audio ${c.trackId}`),
+			key: cell.key,
+			kind: cell.kind,
+			trackName: options.renameTracks && !shared ? buildAudioTrackName(cell.kind, c.title) : shared ? distinctTrackName(c) : c.title,
+			replaces: cell.have.map((h) => h.trackId).filter((id) => !cell.kept.includes(id)),
+		}));
+	});
+	// A replaced track goes, so it needs no new tag.
+	const replaced = new Set(additions.flatMap((a) => a.replaces));
+	return { targetPath: target.path, cells: ordered, additions, retags: retags.filter((id) => !replaced.has(id)) };
+}
+
+/** The release's own track name, or its credit and format when it has none. */
+function distinctTrackName(c: Pick<ReleaseAudioCandidate, "title" | "credit" | "format">): string {
+	return c.title.trim() || [c.credit, c.format].filter(Boolean).join(" ");
 }
 
 export interface ReleaseAudioColumn {
@@ -335,10 +394,64 @@ export interface ReleaseAudioScan {
 	unmatchedSources: string[];
 	/** Every release file read, so a pairing can be changed to any of them. */
 	releaseFiles: string[];
+	tracks: ReleaseAudioTrackSummary[];
+}
+
+/** An audio track by language tag and name, as the Track types table lists it. */
+export interface ReleaseAudioTrackSummary {
+	language: string;
+	title: string;
+	format: string;
+	/** The kind Rabbit reads from the track without a mapping. */
+	kind: AudioTrackType;
+	languageKey: string | null;
+	releases: number;
+	videos: number;
+}
+
+/** Every distinct audio track of the videos and their releases, with how many files have it. */
+export function releaseAudioTrackSummaries(
+	targets: ReleaseAudioFile[],
+	sources: ReleaseAudioFile[],
+	detect?: AudioDetectOptions,
+	languagePriority: string[] = [],
+): ReleaseAudioTrackSummary[] {
+	const found = new Map<string, ReleaseAudioTrackSummary>();
+	const note = (file: ReleaseAudioFile, side: "releases" | "videos") => {
+		for (const track of file.audio) {
+			const id = audioMappingId(track.language, track.title);
+			let summary = found.get(id);
+			if (!summary)
+				found.set(
+					id,
+					(summary = {
+						language: track.language,
+						title: track.title,
+						format: audioFormatLabel(track),
+						kind: releaseAudioKind(track, detect),
+						languageKey: releaseLanguageKey(track.language),
+						releases: 0,
+						videos: 0,
+					}),
+				);
+			summary[side]++;
+		}
+	};
+	for (const file of targets) note(file, "videos");
+	for (const file of sources) note(file, "releases");
+	const tier = buildLangTier(languagePriority.length ? languagePriority : ["*"]);
+	const lang = (t: ReleaseAudioTrackSummary) => t.languageKey ?? "und";
+	return [...found.values()].sort(
+		(a, b) =>
+			tier(lang(a)) - tier(lang(b)) || lang(a).localeCompare(lang(b)) || KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || a.title.localeCompare(b.title),
+	);
 }
 
 /** One column per language and kind any file has, with every row holding a cell for each. */
-export function releaseAudioGrid(rows: ReleaseAudioRow[], languagePriority: string[] = []): Omit<ReleaseAudioScan, "unmatchedSources" | "releaseFiles"> {
+export function releaseAudioGrid(
+	rows: ReleaseAudioRow[],
+	languagePriority: string[] = [],
+): Omit<ReleaseAudioScan, "unmatchedSources" | "releaseFiles" | "tracks"> {
 	const seen = new Map<string, { key: string; language: string; kind: AudioTrackType }>();
 	for (const row of rows)
 		for (const cell of row.cells) if (!seen.has(cell.key)) seen.set(cell.key, { key: cell.key, language: cell.language, kind: cell.kind });
@@ -353,7 +466,8 @@ export function releaseAudioGrid(rows: ReleaseAudioRow[], languagePriority: stri
 			return {
 				...row,
 				cells: columns.map(
-					(col) => byKey.get(col.key) ?? { key: col.key, language: col.language, kind: col.kind, have: [], candidates: [], action: "missing" },
+					(col) =>
+						byKey.get(col.key) ?? { key: col.key, language: col.language, kind: col.kind, have: [], candidates: [], action: "missing", chosen: [], kept: [] },
 				),
 			};
 		}),
@@ -384,22 +498,35 @@ export async function scanReleaseAudio(input: {
 		);
 		return { ...plan, targetName: basename(targetPath), sources };
 	});
-	return { ...releaseAudioGrid(rows, options.languagePriority), unmatchedSources, releaseFiles };
+	const sourceFiles = [...new Set([...pairedSources.values()].flat().map((s) => s.path))].map((path) => inspected.get(path)!);
+	return {
+		...releaseAudioGrid(rows, options.languagePriority),
+		unmatchedSources,
+		releaseFiles,
+		tracks: releaseAudioTrackSummaries(
+			targets.map((path) => inspected.get(path)!),
+			sourceFiles,
+			options.detect,
+			options.languagePriority,
+		),
+	};
 }
 
 /** The job plan that carries out one target's plan, or null when there is nothing to add. */
 export function buildReleaseAudioPlan(
-	plan: Pick<ReleaseAudioTargetPlan, "targetPath" | "additions">,
+	plan: Pick<ReleaseAudioTargetPlan, "targetPath" | "additions"> & Partial<Pick<ReleaseAudioTargetPlan, "retags">>,
 	replaceTarget: boolean,
 	applySettings = false,
+	mappings: ReleaseAudioMapping[] = [],
 ): ReleaseAudioPlan | null {
-	if (!plan.additions.length) return null;
+	if (!plan.additions.length && !plan.retags?.length) return null;
 	const sources = [...new Set(plan.additions.map((a) => a.sourcePath))];
 	return sanitizeReleaseAudioPlan({
 		targetPath: plan.targetPath,
 		sources,
 		replaceTarget,
 		applySettings,
+		...(mappings.length ? { mappings } : {}),
 		additions: plan.additions.map((a) => ({
 			sourceIndex: sources.indexOf(a.sourcePath),
 			trackId: a.trackId,
@@ -424,8 +551,11 @@ const trackId = (value: unknown, what: string): number => {
 export function sanitizeReleaseAudioPlan(raw: ReleaseAudioPlan): ReleaseAudioPlan {
 	if (typeof raw?.targetPath !== "string" || !raw.targetPath) throw new Error("The audio plan has no target");
 	const sources = Array.isArray(raw.sources) ? raw.sources.filter((s): s is string => typeof s === "string" && !!s) : [];
-	if (!sources.length || sources.length !== raw.sources.length) throw new Error("The audio plan has an invalid release");
-	if (!Array.isArray(raw.additions) || !raw.additions.length || raw.additions.length > MAX_ADDITIONS) throw new Error("The audio plan has no tracks to add");
+	if (!Array.isArray(raw.sources) || sources.length !== raw.sources.length) throw new Error("The audio plan has an invalid release");
+	const mappings = sanitizeAudioMappings(raw.mappings);
+	if (!Array.isArray(raw.additions) || raw.additions.length > MAX_ADDITIONS || (!raw.additions.length && !mappings.length))
+		throw new Error("The audio plan has no tracks to add");
+	if (raw.additions.length && !sources.length) throw new Error("The audio plan has an invalid release");
 	const seen = new Set<string>();
 	const additions = raw.additions.map((a): ReleaseAudioAddition => {
 		const sourceIndex = trackId(a?.sourceIndex, "release in the audio plan");
@@ -445,10 +575,37 @@ export function sanitizeReleaseAudioPlan(raw: ReleaseAudioPlan): ReleaseAudioPla
 			replaces: Array.isArray(a.replaces) ? [...new Set(a.replaces.map((r) => trackId(r, "replaced audio track")))] : [],
 		};
 	});
-	return { targetPath: raw.targetPath, sources, additions, replaceTarget: raw.replaceTarget !== false, ...(raw.applySettings ? { applySettings: true } : {}) };
+	return {
+		targetPath: raw.targetPath,
+		sources,
+		additions,
+		replaceTarget: raw.replaceTarget !== false,
+		...(raw.applySettings ? { applySettings: true } : {}),
+		...(mappings.length ? { mappings } : {}),
+	};
+}
+
+const MAPPING_KINDS = new Set<string>([...KINDS, "ignore"]);
+const LANGUAGE_TAG = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/;
+
+/** Audio track mappings from the Track types table, or a queued plan. */
+export function sanitizeAudioMappings(raw: unknown): ReleaseAudioMapping[] {
+	if (raw === undefined) return [];
+	if (!Array.isArray(raw) || raw.length > 500) throw new Error("Invalid audio track mappings");
+	return raw
+		.map((item: any): ReleaseAudioMapping => {
+			const { language, title, kind, as } = item ?? {};
+			if (typeof language !== "string" || language.length > 40 || typeof title !== "string" || title.length > 512)
+				throw new Error("Invalid audio track mapping");
+			if (kind !== undefined && !MAPPING_KINDS.has(kind)) throw new Error(`Invalid audio track type ${String(kind).slice(0, 20)}`);
+			if (as !== undefined && (typeof as !== "string" || !LANGUAGE_TAG.test(as))) throw new Error(`Invalid language tag ${String(as).slice(0, 20)}`);
+			return { language, title, ...(kind !== undefined ? { kind } : {}), ...(as !== undefined ? { as } : {}) };
+		})
+		.filter((m) => m.kind || m.as);
 }
 
 export function describeReleaseAudioPlan(plan: ReleaseAudioPlan): string {
+	if (!plan.additions.length) return "Fixing audio language tags and types";
 	return `Adding ${[...new Set(plan.additions.map((a) => a.language))].join(", ")} audio`;
 }
 
@@ -611,12 +768,18 @@ export function buildReleaseAudioMkvmergeArgs(options: {
 	type Entry = { ref: string; key?: [number, number]; added?: PreparedAudio; target?: MkvTrack; kind: AudioTrackType; isDefault?: boolean };
 	const addedKind = (a: ReleaseAudioAddition): AudioTrackType => (a.isCommentary ? "commentary" : a.isVisualImpaired ? "descriptive" : "main");
 	const detect = options.settings ? audioDetectOptions(options.settings) : undefined;
-	const targetKind = (t: MkvTrack) =>
-		releaseAudioKind(
-			{ title: t.properties.track_name || "", isCommentary: !!t.properties.flag_commentary, isVisualImpaired: !!t.properties.flag_visual_impaired },
-			detect,
-		);
-	const targetLanguage = (t: MkvTrack) => t.properties.language_ietf || t.properties.language || "und";
+	const mappings = indexAudioMappings(plan.mappings);
+	const ownLanguage = (t: MkvTrack) => t.properties.language_ietf || t.properties.language || "und";
+	const traits = (t: MkvTrack) => ({
+		language: ownLanguage(t),
+		title: t.properties.track_name || "",
+		isCommentary: !!t.properties.flag_commentary,
+		isVisualImpaired: !!t.properties.flag_visual_impaired,
+	});
+	// The video's own tracks take the language tag and kind the user mapped them to.
+	const mappedOf = (t: MkvTrack) => mappedAudio(traits(t), mappings, detect);
+	const targetKind = (t: MkvTrack) => mappedOf(t)?.kind ?? releaseAudioKind(traits(t), detect);
+	const targetLanguage = (t: MkvTrack) => mappedOf(t)?.tag ?? ownLanguage(t);
 	let audio: Entry[];
 	if (options.settings) {
 		// The encode's own sort, fed titles that carry each track's kind, so flagged tracks without a telling title sort as what they are.
@@ -652,7 +815,7 @@ export function buildReleaseAudioMkvmergeArgs(options: {
 		const keyFor = (language: string, kind: AudioTrackType): [number, number] => [tier(language), kindRank(kind)];
 		audio = kept.map((t) => {
 			const kind = targetKind(t);
-			return { ref: `0:${t.id}`, key: keyFor(targetLanguage(t), kind), kind };
+			return { ref: `0:${t.id}`, key: keyFor(targetLanguage(t), kind), kind, target: t };
 		});
 		for (const p of prepared) {
 			const kind = addedKind(p.addition);
@@ -667,6 +830,9 @@ export function buildReleaseAudioMkvmergeArgs(options: {
 		if (first) first.isDefault = true;
 	}
 	const isDefault = (p: PreparedAudio) => !!audio.find((e) => e.added === p)?.isDefault;
+	const groupOf = (e: Entry) => `${normalizeLanguageGroup(e.target ? targetLanguage(e.target) : e.added!.addition.language)}:${e.kind}`;
+	const groupSizes = new Map<string, number>();
+	for (const e of audio) groupSizes.set(groupOf(e), (groupSizes.get(groupOf(e)) ?? 0) + 1);
 
 	const order = [
 		...tracks.filter((t) => t.type === "video").map((t) => `0:${t.id}`),
@@ -679,9 +845,12 @@ export function buildReleaseAudioMkvmergeArgs(options: {
 		for (const e of audio) {
 			if (!e.target) continue;
 			const id = e.target.id;
+			const title = e.target.properties.track_name || "";
+			// A track that shares its language and kind with another keeps its name, the only thing that tells them apart.
+			const name = (groupSizes.get(groupOf(e)) ?? 0) > 1 ? title : audioTrackName(e.kind, title);
 			args.push(
 				"--track-name",
-				`${id}:${audioTrackName(e.kind, e.target.properties.track_name || "")}`,
+				`${id}:${name}`,
 				"--default-track-flag",
 				`${id}:${e.isDefault ? 1 : 0}`,
 				"--forced-display-flag",
@@ -692,6 +861,14 @@ export function buildReleaseAudioMkvmergeArgs(options: {
 				`${id}:${e.kind === "descriptive" ? 1 : 0}`,
 			);
 		}
+	}
+	for (const e of audio) {
+		const mapped = e.target && mappedOf(e.target);
+		if (!e.target || !mapped?.changed) continue;
+		const id = e.target.id;
+		if (mapped.tag !== ownLanguage(e.target)) args.push("--language", `${id}:${mapped.tag}`);
+		if (!options.settings && mapped.kind !== releaseAudioKind(traits(e.target), detect))
+			args.push("--commentary-flag", `${id}:${e.kind === "commentary" ? 1 : 0}`, "--visual-impaired-flag", `${id}:${e.kind === "descriptive" ? 1 : 0}`);
 	}
 	args.push(plan.targetPath);
 	for (const index of directSources) {
@@ -795,7 +972,25 @@ export async function runReleaseAudioJob(job: Job, config: AppConfig, updateJob:
 				throw new Error(`${basename(plan.sources[a.sourceIndex]!)} no longer has audio track ${a.trackId}`);
 			for (const id of a.replaces) if (!targetAudio.some((t) => t.id === id)) throw new Error(`The video no longer has audio track ${id}`);
 		}
-		setStep(S_INSPECT, { status: "done", progress: 100, detail: `${plan.additions.length} audio track(s) to add` });
+		setStep(S_INSPECT, {
+			status: "done",
+			progress: 100,
+			detail: plan.additions.length ? `${plan.additions.length} audio track(s) to add` : "Only language tags and types change",
+		});
+		// Syncing compares the video's audio with the release's in the same language, so it goes by the corrected tags,
+		// each side named alike, such as "ja" for both "jpn" and "ja".
+		const mappings = indexAudioMappings(plan.mappings);
+		const detect = audioDetectOptions(job.settings);
+		const relabel = (probe: ProbeResult, tracks: ReleaseAudioTrack[]): ProbeResult => ({
+			...probe,
+			audioStreams: probe.audioStreams.map((stream, i) => {
+				const track = tracks[i];
+				if (!track) return stream;
+				const tag = mappedAudio(track, mappings, detect)?.tag ?? track.language;
+				return { ...stream, language: releaseLanguageKey(tag) ?? "und" };
+			}),
+		});
+		const alignTargetProbe = relabel(targetProbe, targetAudio);
 
 		setStep(S_ALIGN, { status: "active", progress: 10, detail: "Comparing the audio of the releases" });
 		const warnings: string[] = [];
@@ -806,7 +1001,12 @@ export async function runReleaseAudioJob(job: Job, config: AppConfig, updateJob:
 		for (const [n, index] of used.entries()) {
 			const path = plan.sources[index]!;
 			const label = used.length > 1 ? `${basename(path)}: ` : "";
-			const alignment = await alignReleaseFiles(plan.targetPath, path, { cacheDir: config.tempDir, targetProbe, sourceProbe: sourceProbes[index], signal });
+			const alignment = await alignReleaseFiles(plan.targetPath, path, {
+				cacheDir: config.tempDir,
+				targetProbe: alignTargetProbe,
+				sourceProbe: relabel(sourceProbes[index]!, sourceAudio[index]!),
+				signal,
+			});
 			checkCancelled();
 			const problem = alignmentProblem(alignment);
 			if (problem) {
@@ -829,8 +1029,8 @@ export async function runReleaseAudioJob(job: Job, config: AppConfig, updateJob:
 			setStep(S_ALIGN, { progress: Math.round(((n + 1) / used.length) * 100) });
 		}
 		for (const warning of warnings) Logger.warn(`[audio] ${warning}`);
-		if (!additions.length) throw new Error(warnings.join(". "));
-		const detail = details.join(", ");
+		if (plan.additions.length && !additions.length) throw new Error(warnings.join(". "));
+		const detail = details.join(", ") || "no release to compare";
 		setStep(S_ALIGN, { status: "done", progress: 100, detail: detail.charAt(0).toUpperCase() + detail.slice(1) });
 
 		setStep(S_PREPARE, { status: "active", progress: 0 });
@@ -885,13 +1085,13 @@ export async function runReleaseAudioJob(job: Job, config: AppConfig, updateJob:
 			prepared.push({ addition, ...own, file: opus });
 			rebuilt++;
 		}
-		if (!prepared.length) throw new Error(warnings.join(". "));
+		if (plan.additions.length && !prepared.length) throw new Error(warnings.join(". "));
 		if (warnings.length) updateJob({ warning: warnings.join(". ") });
 		const copied = prepared.length - rebuilt;
 		setStep(S_PREPARE, {
 			status: "done",
 			progress: 100,
-			detail: [copied ? `${copied} copied` : "", rebuilt ? `${rebuilt} encoded to Opus` : ""].filter(Boolean).join(", "),
+			detail: [copied ? `${copied} copied` : "", rebuilt ? `${rebuilt} encoded to Opus` : ""].filter(Boolean).join(", ") || "Nothing to add",
 		});
 
 		setStep(S_MUX, { status: "active", progress: 0, detail: "Copying streams without video encoding" });
@@ -904,7 +1104,11 @@ export async function runReleaseAudioJob(job: Job, config: AppConfig, updateJob:
 			languagePriority: job.settings.audioLanguagePriority,
 			...(plan.applySettings ? { settings: job.settings } : {}),
 		});
-		Logger.info(`[audio] Adding ${prepared.map((p) => p.addition.language).join(", ")} audio to ${basename(plan.targetPath)}`);
+		Logger.info(
+			prepared.length
+				? `[audio] Adding ${prepared.map((p) => p.addition.language).join(", ")} audio to ${basename(plan.targetPath)}`
+				: `[audio] Fixing the audio tags of ${basename(plan.targetPath)}`,
+		);
 		const merged = await run(args, {
 			signal,
 			onStdoutLine: (line) => {

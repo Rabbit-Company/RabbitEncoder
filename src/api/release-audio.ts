@@ -7,6 +7,7 @@ import {
 	inspectReleaseAudioFile,
 	planReleaseAudio,
 	releaseAudioDefaults,
+	sanitizeAudioMappings,
 	scanReleaseAudio,
 	type ReleaseAudioFile,
 	type ReleaseAudioOptions,
@@ -18,6 +19,8 @@ import { resolveReleaseFolders, resolveReleaseOverrides } from "./release-subs";
 
 const MAX_FILES = 500;
 const MAX_ROW_SOURCES = 10;
+/** Tracks one language and kind can take when more than one per language is allowed. */
+const MAX_CELL_TRACKS = 8;
 
 function resolveSources(raw: unknown, config: AppConfig): string[] {
 	if (!Array.isArray(raw)) throw new Error("Each episode needs its list of releases");
@@ -36,12 +39,22 @@ function resolveChoices(raw: unknown, sources: string[], config: AppConfig): Non
 			out[key] = null;
 			continue;
 		}
-		const choice = value as { sourcePath?: unknown; trackId?: unknown };
-		const sourcePath = resolveAllowedMkv(choice?.sourcePath, config, "Release");
-		const trackId = Number(choice?.trackId);
-		if (!sources.includes(sourcePath) || !Number.isInteger(trackId) || trackId < 0)
-			throw new Error(`The choice for ${key} names a release the episode was not paired with`);
-		out[key] = { sourcePath, trackId };
+		const pick = (raw: unknown) => {
+			const choice = raw as { sourcePath?: unknown; trackId?: unknown };
+			const sourcePath = resolveAllowedMkv(choice?.sourcePath, config, "Release");
+			const trackId = Number(choice?.trackId);
+			if (!sources.includes(sourcePath) || !Number.isInteger(trackId) || trackId < 0)
+				throw new Error(`The choice for ${key} names a release the episode was not paired with`);
+			return { sourcePath, trackId };
+		};
+		const several = value as { tracks?: unknown; keep?: unknown };
+		if (several && typeof several === "object" && "tracks" in several) {
+			if (!Array.isArray(several.tracks) || several.tracks.length > MAX_CELL_TRACKS || !Array.isArray(several.keep) || several.keep.length > MAX_CELL_TRACKS)
+				throw new Error(`Invalid audio choice ${key.slice(0, 40)}`);
+			const keep = several.keep.map(Number);
+			if (keep.some((id) => !Number.isInteger(id) || id < 0)) throw new Error(`Invalid audio choice ${key.slice(0, 40)}`);
+			out[key] = { tracks: several.tracks.map(pick), keep };
+		} else out[key] = pick(value);
 	}
 	return out;
 }
@@ -49,7 +62,7 @@ function resolveChoices(raw: unknown, sources: string[], config: AppConfig): Non
 export function registerReleaseAudioRoutes(app: Web, config: AppConfig): void {
 	app.post("/api/release-audio/scan", async (c) => {
 		try {
-			const raw = (await c.req.json()) as { targets?: unknown; targetDir?: unknown; sourceDirs?: unknown; overrides?: unknown };
+			const raw = (await c.req.json()) as { targets?: unknown; targetDir?: unknown; sourceDirs?: unknown; overrides?: unknown; mappings?: unknown };
 			const targets = Array.isArray(raw.targets)
 				? raw.targets.map((path) => resolveAllowedMkv(path, config, "Video"))
 				: mkvFilesIn(resolveAllowedDirectory(raw.targetDir, config));
@@ -62,7 +75,7 @@ export function registerReleaseAudioRoutes(app: Web, config: AppConfig): void {
 				targets: unique,
 				sourceDirs,
 				overrides: resolveReleaseOverrides(raw.overrides, unique, config),
-				options: releaseAudioDefaults(config.defaults),
+				options: { ...releaseAudioDefaults(config.defaults), mappings: sanitizeAudioMappings(raw.mappings) },
 				signal: c.req.signal,
 			});
 			return c.json(scan);
@@ -73,7 +86,8 @@ export function registerReleaseAudioRoutes(app: Web, config: AppConfig): void {
 
 	app.post("/api/release-audio/jobs", async (c) => {
 		try {
-			const raw = (await c.req.json()) as { rows?: unknown; replaceTarget?: unknown; applySettings?: unknown };
+			const raw = (await c.req.json()) as { rows?: unknown; replaceTarget?: unknown; applySettings?: unknown; mappings?: unknown };
+			const mappings = sanitizeAudioMappings(raw.mappings);
 			if (!Array.isArray(raw.rows) || !raw.rows.length) throw new Error("Choose at least one episode");
 			if (raw.rows.length > MAX_FILES) throw new Error(`Copying audio from releases is limited to ${MAX_FILES} episodes`);
 			const rows = raw.rows.map((row: any) => {
@@ -99,9 +113,9 @@ export function registerReleaseAudioRoutes(app: Web, config: AppConfig): void {
 				const planned = planReleaseAudio(
 					inspected.get(row.targetPath)!,
 					row.sourcePaths.map((path) => inspected.get(path)!),
-					{ ...defaults, choices: row.choices },
+					{ ...defaults, choices: row.choices, mappings },
 				);
-				const plan = buildReleaseAudioPlan(planned, raw.replaceTarget !== false, applySettings);
+				const plan = buildReleaseAudioPlan(planned, raw.replaceTarget !== false, applySettings, mappings);
 				if (plan) plans.push(plan);
 			}
 			const jobs = plans.map((plan) => addAudioJob(plan));

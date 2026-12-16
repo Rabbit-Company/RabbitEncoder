@@ -2554,6 +2554,11 @@
 								><input type="checkbox" id="release-audio-apply" checked /> Apply Rabbit's audio settings: encode added tracks to Opus at your bitrates, then
 								order, name and set the defaults of all audio as an encode does</label
 							>
+							<label
+								class="repair-flag"
+								title="Tick every track a language should get, such as two English dubs. Tracks that share a language keep the names they have in the release, so they can be told apart."
+								><input type="checkbox" id="release-audio-several" /> More than one track per language</label
+							>
 						</div>
 						<div class="repair-path-actions">
 							<button class="btn btn-ghost" id="release-audio-scan-btn" type="button" disabled>Read releases</button>
@@ -2565,6 +2570,7 @@
 						</div>
 						<div id="release-audio-error" class="sub-preview-error" style="display: none"></div>
 						<div id="release-audio-summary" class="repair-audit-summary"></div>
+						<div id="release-audio-mapping"></div>
 						<div id="release-audio-grid" class="release-subs-grid"></div>
 						<div id="release-audio-unmatched"></div>
 					</div>

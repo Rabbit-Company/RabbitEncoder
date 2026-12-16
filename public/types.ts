@@ -741,14 +741,23 @@ export interface ReleaseAudioCell {
 	have: { trackId: number; title: string; language: string; format: string }[];
 	candidates: ReleaseAudioCandidate[];
 	action: ReleaseCellAction;
-	chosen?: ReleaseAudioCandidate;
+	/** The tracks to add, in the order chosen. */
+	chosen: ReleaseAudioCandidate[];
+	/** The video's own tracks that stay. */
+	kept: number[];
 }
+
+export type ReleaseAudioPick = { sourcePath: string; trackId: number };
+/** One track for the cell, or with more than one track per language, every track to add and the video's own tracks to keep. */
+export type ReleaseAudioChoice = ReleaseAudioPick | { tracks: ReleaseAudioPick[]; keep: number[] };
 
 export interface ReleaseAudioRow {
 	targetPath: string;
 	targetName: string;
 	sources: ReleaseRow["sources"];
 	cells: ReleaseAudioCell[];
+	/** Tracks of the video whose language tag or kind a mapping changes. */
+	retags: number[];
 }
 
 export interface ReleaseAudioScan {
@@ -756,6 +765,27 @@ export interface ReleaseAudioScan {
 	rows: ReleaseAudioRow[];
 	unmatchedSources: string[];
 	releaseFiles: string[];
+	tracks: ReleaseAudioTrackSummary[];
+}
+
+/** An audio track by language tag and name, as the Track types table lists it. */
+export interface ReleaseAudioTrackSummary {
+	language: string;
+	title: string;
+	format: string;
+	/** The kind Rabbit reads from the track without a mapping. */
+	kind: string;
+	languageKey: string | null;
+	releases: number;
+	videos: number;
+}
+
+/** What the user says audio tracks of this language tag and name are. kind "ignore" leaves them out, as replaces the tag. */
+export interface ReleaseAudioMapping {
+	language: string;
+	title: string;
+	kind?: string;
+	as?: string;
 }
 
 export type AudioTrackChoice = "auto" | "copy" | "encode" | "remove";

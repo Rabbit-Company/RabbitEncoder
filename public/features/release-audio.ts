@@ -1,4 +1,12 @@
-import type { ReleaseAudioCandidate, ReleaseAudioCell, ReleaseAudioRow, ReleaseAudioScan, ReleaseCheck } from "../types";
+import type {
+	ReleaseAudioCandidate,
+	ReleaseAudioCell,
+	ReleaseAudioChoice,
+	ReleaseAudioMapping,
+	ReleaseAudioRow,
+	ReleaseAudioScan,
+	ReleaseCheck,
+} from "../types";
 import { createReleaseAudioJobs, fetchReleaseAudioScan, fetchReleaseCheck } from "../api/client";
 import { buttonById, byId, inputById } from "../shared/dom";
 import { errorMessage } from "../shared/errors";
@@ -27,6 +35,11 @@ let releaseDirs: Array<{ path: string; offset: string; file?: boolean }> = [];
 let scan: ReleaseAudioScan | null = null;
 /** What each cell takes, by episode then column: a candidate's id, or "" to leave the cell as the video has it. */
 let selections = new Map<string, Map<string, string>>();
+/** With more than one track per language: by episode then column, the candidates to add and the video's own tracks to keep. */
+let picks = new Map<string, Map<string, { add: string[]; keep: number[] }>>();
+/** Track mappings by language tag and name. They outlive a scan, so reading the releases again keeps them. */
+let mappings = new Map<string, ReleaseAudioMapping>();
+let mappingsOpen = false;
 /** Columns turned off, which no episode takes. */
 let excluded = new Set<string>();
 let checks = new Map<string, { loading: boolean; results?: ReleaseCheck[]; error?: string }>();
@@ -49,6 +62,9 @@ const escapeHtml = (value: unknown): string =>
 		.replace(/'/g, "&#039;");
 
 const fileName = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+const KIND_NAMES: Record<string, string> = { main: "Main", commentary: "Commentary", descriptive: "Audio Description", karaoke: "Karaoke" };
+const mappingId = (language: string, title: string): string => `${language}\n${title}`;
+const mappingList = (): ReleaseAudioMapping[] => [...mappings.values()].filter((m) => m.kind || m.as);
 const candidateId = (c: Pick<ReleaseAudioCandidate, "sourcePath" | "trackId">): string => `${c.trackId}\n${c.sourcePath}`;
 
 function setError(message: string): void {
@@ -61,6 +77,7 @@ const currentOptions = () => ({
 	...(targetDir ? { targetDir } : { targets: targetVideos }),
 	sourceDirs: releaseDirs.map((dir) => ({ path: dir.path, ...(dir.offset.trim() ? { offset: Number(dir.offset) } : {}) })),
 	overrides: [...chosenReleases].map(([targetPath, sourcePaths]) => ({ targetPath, sourcePaths })),
+	mappings: mappingList(),
 });
 const isStale = () => !!scan && scannedWith !== JSON.stringify(currentOptions());
 
@@ -110,7 +127,26 @@ function renderFolders(): void {
 
 function selectionOf(row: ReleaseAudioRow, cell: ReleaseAudioCell): string {
 	if (excluded.has(cell.key)) return "";
-	return selections.get(row.targetPath)?.get(cell.key) ?? (cell.chosen ? candidateId(cell.chosen) : "");
+	return selections.get(row.targetPath)?.get(cell.key) ?? (cell.chosen[0] ? candidateId(cell.chosen[0]) : "");
+}
+
+const severalPerLanguage = (): boolean => inputById("release-audio-several").checked;
+
+/** What a cell takes with more than one track per language, starting from what one track would take. */
+function picksOf(row: ReleaseAudioRow, cell: ReleaseAudioCell): { add: string[]; keep: number[] } {
+	if (excluded.has(cell.key)) return { add: [], keep: cell.have.map((h) => h.trackId) };
+	const stored = picks.get(row.targetPath)?.get(cell.key);
+	if (stored) return stored;
+	const selected = selectionOf(row, cell);
+	return { add: selected ? [selected] : [], keep: selected ? [] : cell.have.map((h) => h.trackId) };
+}
+
+/** The track name first, as releases often share one credit, such as two English dubs of one Blu-ray. */
+function candidateLabel(c: ReleaseAudioCandidate): string {
+	const source = c.credit ?? fileName(c.sourcePath);
+	const title = c.title.trim();
+	const showSource = !title || !title.toLowerCase().includes(source.toLowerCase());
+	return [title, showSource ? source : "", c.format].filter(Boolean).join(" · ");
 }
 
 function cellState(cell: ReleaseAudioCell, selected: string): "missing" | "have" | "add" | "replace" | "skip" {
@@ -128,12 +164,11 @@ function renderCell(row: ReleaseAudioRow, rowIndex: number, cell: ReleaseAudioCe
 			? `<td class="release-cell is-have" title="${escapeHtml(haveTitles)}">✓</td>`
 			: '<td class="release-cell is-missing" title="No file has it">—</td>';
 	}
+	if (severalPerLanguage()) return renderPicksCell(row, rowIndex, cell, haveTitles);
 	const options = [
 		`<option value="" ${selected ? "" : "selected"}>${cell.have.length ? "✓ Keep" : "Don't add"}</option>`,
 		...cell.candidates.map((c) => {
-			const source = c.credit ?? fileName(c.sourcePath);
-			const trackTitle = c.title.trim() && c.title.trim().toLowerCase() !== source.toLowerCase() ? c.title.trim() : "";
-			const label = `${cell.have.length ? "Replace with " : ""}${[source, trackTitle, c.format].filter(Boolean).join(" · ")}`;
+			const label = `${cell.have.length ? "Replace with " : ""}${candidateLabel(c)}`;
 			const id = candidateId(c);
 			return `<option value="${escapeHtml(id)}" ${id === selected ? "selected" : ""} title="${escapeHtml(`${c.title || "Untitled"}\n${fileName(c.sourcePath)}`)}">${escapeHtml(label)}</option>`;
 		}),
@@ -144,6 +179,26 @@ function renderCell(row: ReleaseAudioRow, rowIndex: number, cell: ReleaseAudioCe
 	return `<td class="release-cell is-${state}" title="${escapeHtml(title)}">
 		<select class="select-input release-cell-select" data-release-row="${rowIndex}" data-release-key="${escapeHtml(cell.key)}" ${excluded.has(cell.key) ? "disabled" : ""}>${options}</select>
 	</td>`;
+}
+
+/** A tick for each track of the video to keep and each release track to add. */
+function renderPicksCell(row: ReleaseAudioRow, rowIndex: number, cell: ReleaseAudioCell, haveTitles: string): string {
+	const { add, keep } = picksOf(row, cell);
+	const off = excluded.has(cell.key);
+	const replaced = add.length > 0 && keep.length < cell.have.length;
+	const state = !add.length ? (cell.have.length ? "have" : "skip") : replaced ? "replace" : "add";
+	const attrs = `data-release-picks-row="${rowIndex}" data-release-key="${escapeHtml(cell.key)}"`;
+	const own = cell.have.map((h) => {
+		const label = [h.title || "Untitled", h.format].filter(Boolean).join(" · ");
+		// Without a track to add nothing changes, so the video's own tracks stay.
+		return `<label class="release-cell-pick" title="${add.length ? "Keep this track of the video" : "Tick a release track to replace this one"}"><input type="checkbox" ${attrs} data-release-keep="${h.trackId}" ${!add.length || keep.includes(h.trackId) ? "checked" : ""} ${off || !add.length ? "disabled" : ""}> <span>Keep ${escapeHtml(label)}</span></label>`;
+	});
+	const added = cell.candidates.map((c) => {
+		const id = candidateId(c);
+		return `<label class="release-cell-pick" title="${escapeHtml(`${c.title || "Untitled"}\n${fileName(c.sourcePath)}`)}"><input type="checkbox" ${attrs} data-release-add="${escapeHtml(id)}" ${add.includes(id) ? "checked" : ""} ${off ? "disabled" : ""}> <span>${escapeHtml(candidateLabel(c))}</span></label>`;
+	});
+	const title = cell.have.length ? `The video has: ${haveTitles}` : `${cell.candidates.length} release track${cell.candidates.length === 1 ? "" : "s"}`;
+	return `<td class="release-cell is-${state}" title="${escapeHtml(title)}"><div class="release-cell-picks">${[...own, ...added].join("")}</div></td>`;
 }
 
 function renderCheck(row: ReleaseAudioRow): string {
@@ -184,18 +239,25 @@ function renderRow(row: ReleaseAudioRow, rowIndex: number): string {
 function plannedRows() {
 	if (!scan) return [];
 	return scan.rows
-		.filter((row) => row.sources.length)
+		.filter((row) => row.sources.length || row.retags?.length)
 		.map((row) => {
-			const choices: Record<string, { sourcePath: string; trackId: number } | null> = {};
+			const choices: Record<string, ReleaseAudioChoice | null> = {};
 			let changes = 0;
 			for (const cell of row.cells) {
 				if (!cell.candidates.length) continue;
+				if (severalPerLanguage()) {
+					const { add, keep } = picksOf(row, cell);
+					const tracks = cell.candidates.filter((c) => add.includes(candidateId(c))).map((c) => ({ sourcePath: c.sourcePath, trackId: c.trackId }));
+					choices[cell.key] = tracks.length ? { tracks, keep } : null;
+					changes += tracks.length;
+					continue;
+				}
 				const selected = selectionOf(row, cell);
 				const picked = selected ? cell.candidates.find((c) => candidateId(c) === selected) : undefined;
 				choices[cell.key] = picked ? { sourcePath: picked.sourcePath, trackId: picked.trackId } : null;
 				if (picked) changes++;
 			}
-			return { targetPath: row.targetPath, sourcePaths: row.sources.map((s) => s.path), choices, changes };
+			return { targetPath: row.targetPath, sourcePaths: row.sources.map((s) => s.path), choices, changes, retags: row.retags?.length ?? 0 };
 		});
 }
 
@@ -205,9 +267,11 @@ function renderGrid(): void {
 		grid.innerHTML = '<div class="repair-empty">Choose a folder of videos or single videos, and at least one release folder or file, then read them.</div>';
 		byId("release-audio-summary").textContent = "";
 		byId("release-audio-unmatched").innerHTML = "";
+		renderMappings();
 		renderQueueButton();
 		return;
 	}
+	renderMappings();
 	const head = scan.columns
 		.map(
 			(col) =>
@@ -221,9 +285,11 @@ function renderGrid(): void {
 
 	const planned = plannedRows();
 	const tracks = planned.reduce((n, r) => n + r.changes, 0);
-	const episodes = planned.filter((r) => r.changes).length;
-	const unpaired = scan.rows.length - planned.length;
+	const retagged = planned.reduce((n, r) => n + r.retags, 0);
+	const episodes = planned.filter((r) => r.changes || r.retags).length;
+	const unpaired = scan.rows.filter((row) => !row.sources.length).length;
 	const parts = [`${tracks} track${tracks === 1 ? "" : "s"} for ${episodes} of ${scan.rows.length} episode${scan.rows.length === 1 ? "" : "s"}`];
+	if (retagged) parts.push(`${retagged} track${retagged === 1 ? "" : "s"} of the videos retagged`);
 	if (unpaired) parts.push(`${unpaired} without a release`);
 	if (isStale()) parts.push("the folders changed, read the releases again");
 	byId("release-audio-summary").textContent = parts.join(" | ");
@@ -237,7 +303,7 @@ function renderGrid(): void {
 
 function renderQueueButton(): void {
 	const button = buttonById("release-audio-queue-btn");
-	const episodes = plannedRows().filter((r) => r.changes).length;
+	const episodes = plannedRows().filter((r) => r.changes || r.retags).length;
 	button.textContent = episodes ? `Queue ${episodes} episode${episodes === 1 ? "" : "s"}` : "Queue episodes";
 	button.disabled = !episodes || isStale() || scanning;
 }
@@ -247,6 +313,79 @@ export function openReleaseAudio(): void {
 	renderFolders();
 	renderGrid();
 	byId("release-audio-modal").style.display = "";
+}
+
+/** Every audio track the videos and releases have, to say what one really is when its tag or name misleads. */
+function renderMappings(): void {
+	const box = byId("release-audio-mapping");
+	if (!scan?.tracks?.length) {
+		box.innerHTML = "";
+		return;
+	}
+	const mapped = mappingList().length;
+	const rows = scan.tracks
+		.map((track, i) => {
+			const mapping = mappings.get(mappingId(track.language, track.title));
+			const name = escapeHtml(track.title || "Untitled");
+			const tag = escapeHtml(track.language || "und");
+			const kinds = Object.entries(KIND_NAMES)
+				.map(([kind, label]) => `<option value="${kind}" ${mapping?.kind === kind ? "selected" : ""}>${label}</option>`)
+				.join("");
+			const found = [
+				track.releases ? `${track.releases} release file${track.releases === 1 ? "" : "s"}` : "",
+				track.videos ? `${track.videos} video${track.videos === 1 ? "" : "s"}` : "",
+			]
+				.filter(Boolean)
+				.join(", ");
+			return `<tr class="${mapping?.kind || mapping?.as ? "is-mapped" : ""}">
+				<td><div class="release-mapping-title">${name}</div><div class="release-mapping-meta">${tag} · ${escapeHtml(track.format)}</div></td>
+				<td class="release-mapping-found">${escapeHtml(found)}</td>
+				<td><select class="select-input" data-map-kind="${i}" aria-label="Type of ${name}">
+					<option value="">Auto (${escapeHtml(KIND_NAMES[track.kind] ?? track.kind)})</option>${kinds}<option value="ignore" ${mapping?.kind === "ignore" ? "selected" : ""}>Leave out</option>
+				</select></td>
+				<td><input class="repair-input" data-map-language="${i}" value="${escapeHtml(mapping?.as ?? "")}" maxlength="35" data-language-picker="single" data-language-codes="tag" data-language-empty="Keep ${tag}" aria-label="Language of ${name}"></td>
+			</tr>`;
+		})
+		.join("");
+	box.innerHTML = `<details class="release-subs-mapping" ${mappingsOpen || mapped ? "open" : ""}>
+		<summary>Track types${mapped ? ` · ${mapped} mapped` : ""}</summary>
+		<p class="repair-subtitle">Set what a track is when it is tagged or named wrong, such as an English dub tagged Japanese, or a commentary without its flag. A choice applies to every episode with a track of that language and name, in the releases and the videos. Added tracks get the language and type you set, tracks of the videos are retagged, and releases are synced by the corrected languages. The releases are then read again.</p>
+		<div class="release-mapping-scroll"><table class="release-grid release-mapping-table">
+			<thead><tr><th scope="col">Track</th><th scope="col">Found in</th><th scope="col">Type</th><th scope="col">Language tag</th></tr></thead>
+			<tbody>${rows}</tbody>
+		</table></div>
+	</details>`;
+}
+
+export function handleReleaseAudioMappingToggle(event: Event): void {
+	if (event.target instanceof HTMLDetailsElement) mappingsOpen = event.target.open;
+}
+
+export function handleReleaseAudioMappingChange(event: Event): void {
+	const element = event.target;
+	if (!scan || !(element instanceof HTMLSelectElement || element instanceof HTMLInputElement)) return;
+	const index = element.dataset.mapKind ?? element.dataset.mapLanguage;
+	const track = index === undefined ? undefined : scan.tracks[Number(index)];
+	if (!track) return;
+	const id = mappingId(track.language, track.title);
+	const mapping: ReleaseAudioMapping = { ...(mappings.get(id) ?? { language: track.language, title: track.title }) };
+	if (element.dataset.mapKind !== undefined) {
+		if (element.value) mapping.kind = element.value;
+		else delete mapping.kind;
+	} else {
+		const tag = element.value.trim();
+		if (tag && tag !== track.language) mapping.as = tag;
+		else delete mapping.as;
+	}
+	if (mapping.kind || mapping.as) mappings.set(id, mapping);
+	else mappings.delete(id);
+	mappingsOpen = true;
+	void scanReleaseAudio(true);
+}
+
+/** Switching between one and several tracks per language only changes how the grid offers them. */
+export function handleReleaseAudioSeveralChange(): void {
+	renderGrid();
 }
 
 export function closeReleaseAudio(): void {
@@ -345,8 +484,18 @@ export async function scanReleaseAudio(keep = false): Promise<void> {
 					if (value && !cell?.candidates.some((c) => candidateId(c) === value)) byKey.delete(key);
 				}
 			}
+			for (const row of scan.rows) {
+				const byKey = picks.get(row.targetPath);
+				if (!byKey) continue;
+				for (const [key, value] of byKey) {
+					const cell = row.cells.find((c) => c.key === key);
+					value.add = value.add.filter((id) => cell?.candidates.some((c) => candidateId(c) === id));
+					value.keep = value.keep.filter((id) => cell?.have.some((h) => h.trackId === id));
+				}
+			}
 		} else {
 			selections = new Map();
+			picks = new Map();
 			excluded = new Set();
 			checks = new Map();
 			lastPick = null;
@@ -380,6 +529,21 @@ export function handleReleaseAudioGridChange(event: Event): void {
 		const { paths, pick } = pickRelease(view, row, Number(element.dataset.releaseSourceIndex), element.value);
 		lastPick = pick;
 		setChosenReleases(row.targetPath, paths);
+		return;
+	}
+	if (element instanceof HTMLInputElement && element.dataset.releasePicksRow !== undefined) {
+		const row = scan.rows[Number(element.dataset.releasePicksRow)];
+		const cell = row?.cells.find((c) => c.key === element.dataset.releaseKey);
+		if (!row || !cell) return;
+		const current = picksOf(row, cell);
+		const next = { add: [...current.add], keep: [...current.keep] };
+		const toggle = <T>(list: T[], value: T) => (element.checked ? [...list.filter((v) => v !== value), value] : list.filter((v) => v !== value));
+		if (element.dataset.releaseAdd !== undefined) next.add = toggle(next.add, element.dataset.releaseAdd);
+		if (element.dataset.releaseKeep !== undefined) next.keep = toggle(next.keep, Number(element.dataset.releaseKeep));
+		let byKey = picks.get(row.targetPath);
+		if (!byKey) picks.set(row.targetPath, (byKey = new Map()));
+		byKey.set(cell.key, next);
+		renderGrid();
 		return;
 	}
 	if (!(element instanceof HTMLSelectElement) || element.dataset.releaseRow === undefined) return;
@@ -450,7 +614,7 @@ export async function handleReleaseAudioGridClick(event: MouseEvent): Promise<vo
 }
 
 export async function queueReleaseAudio(): Promise<void> {
-	const rows = plannedRows().filter((r) => r.changes);
+	const rows = plannedRows().filter((r) => r.changes || r.retags);
 	if (!rows.length) return;
 	setError("");
 	const button = buttonById("release-audio-queue-btn");
@@ -458,9 +622,10 @@ export async function queueReleaseAudio(): Promise<void> {
 	button.textContent = "Queueing...";
 	try {
 		await createReleaseAudioJobs({
-			rows: rows.map(({ changes: _changes, ...row }) => row),
+			rows: rows.map(({ changes: _changes, retags: _retags, ...row }) => row),
 			replaceTarget: byId<HTMLSelectElement>("release-audio-save-mode").value === "existing",
 			applySettings: inputById("release-audio-apply").checked,
+			mappings: mappingList(),
 		});
 		closeReleaseAudio();
 		await update();

@@ -31,6 +31,8 @@ import type {
 	ReleaseCheck,
 	ReleaseScan,
 	ReleaseTrackMapping,
+	ReleaseAudioChoice,
+	ReleaseAudioMapping,
 	ReleaseAudioScan,
 	AudioTracksScan,
 	AudioTrackChoice,
@@ -327,6 +329,7 @@ export async function fetchReleaseAudioScan(options: {
 	targets?: string[];
 	sourceDirs: Array<{ path: string; offset?: number }>;
 	overrides: { targetPath: string; sourcePaths: string[] }[];
+	mappings: ReleaseAudioMapping[];
 }): Promise<ReleaseAudioScan> {
 	const response = await authFetch(`${API}/api/release-audio/scan`, {
 		method: "POST",
@@ -339,9 +342,10 @@ export async function fetchReleaseAudioScan(options: {
 }
 
 export async function createReleaseAudioJobs(options: {
-	rows: { targetPath: string; sourcePaths: string[]; choices: Record<string, { sourcePath: string; trackId: number } | null> }[];
+	rows: { targetPath: string; sourcePaths: string[]; choices: Record<string, ReleaseAudioChoice | null> }[];
 	replaceTarget: boolean;
 	applySettings: boolean;
+	mappings: ReleaseAudioMapping[];
 }): Promise<{ jobIds: string[]; unchanged: number }> {
 	const response = await authFetch(`${API}/api/release-audio/jobs`, {
 		method: "POST",

@@ -651,6 +651,20 @@ export interface ReleaseAudioPlan {
 	replaceTarget: boolean;
 	/** Encode added tracks to Opus, and order, name and flag all audio, as an encode does with the job's settings. */
 	applySettings?: boolean;
+	/** What the user says audio tracks of this language tag and name are, in the video and the releases. */
+	mappings?: ReleaseAudioMapping[];
+}
+
+/**
+ * What the user says an audio track is, for every track of this language tag
+ * and name. kind "ignore" leaves the track out of the grid. as replaces its
+ * language tag, such as "ja" for an English dub tagged Japanese.
+ */
+export interface ReleaseAudioMapping {
+	language: string;
+	title: string;
+	kind?: AudioTrackType | "ignore";
+	as?: string;
 }
 
 /** What an HDR job does with HDR10+ metadata: keep it, remove it, measure it from the video, measure it with
