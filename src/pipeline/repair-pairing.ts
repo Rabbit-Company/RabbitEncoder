@@ -23,12 +23,12 @@ export interface RepairPairSuggestion {
 const BRACKET_RE = /\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g;
 
 const PATTERNS: { re: RegExp; season: ((m: RegExpMatchArray) => number) | null; episode: (m: RegExpMatchArray) => number }[] = [
-	// S01E02, s1.e2, S01 E02
-	{ re: /\bS(\d{1,3})[\s._-]*E(\d{1,4})\b/i, season: (m) => Number(m[1]), episode: (m) => Number(m[2]) },
+	// S01E02, s1.e2, S01 E02, S01E02v3
+	{ re: /\bS(\d{1,3})[\s._-]*E(\d{1,4})(?:v\d+)?\b/i, season: (m) => Number(m[1]), episode: (m) => Number(m[2]) },
 	// 1x02
-	{ re: /\b(\d{1,3})x(\d{1,4})\b/i, season: (m) => Number(m[1]), episode: (m) => Number(m[2]) },
+	{ re: /\b(\d{1,3})x(\d{1,4})(?:v\d+)?\b/i, season: (m) => Number(m[1]), episode: (m) => Number(m[2]) },
 	// E02, Ep02, Episode 2
-	{ re: /\bE(?:p(?:isode)?)?[\s._-]*(\d{1,4})\b/i, season: null, episode: (m) => Number(m[1]) },
+	{ re: /\bE(?:p(?:isode)?)?[\s._-]*(\d{1,4})(?:v\d+)?\b/i, season: null, episode: (m) => Number(m[1]) },
 	// "Show Name - 02" / "Show Name - 02v2", the usual fansub form
 	{ re: /(?:^|[\s._])-[\s._]*(\d{1,4})(?:v\d+)?(?=$|[\s._-])/, season: null, episode: (m) => Number(m[1]) },
 	// "[Group] Show Name 02 (BD 1080p)", a number ending the name. A year there is not an episode.

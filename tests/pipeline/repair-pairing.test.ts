@@ -10,6 +10,12 @@ describe("parseEpisodeKey", () => {
 		expect(parseEpisodeKey("[Group] Show - 02v2 [1080p].mkv")).toEqual({ season: 1, episode: 2 });
 	});
 
+	test("allows a release version after the episode number", () => {
+		expect(parseEpisodeKey("Show Name - S04E01v3 (WEB 1080p HEVC E-AC-3) [Dual Audio] [0123ABCD].mkv")).toEqual({ season: 4, episode: 1 });
+		expect(parseEpisodeKey("Show 1x02v2.mkv")).toEqual({ season: 1, episode: 2 });
+		expect(parseEpisodeKey("Show Ep07v2.mkv")).toEqual({ season: 1, episode: 7 });
+	});
+
 	test("ignores years, resolutions and hashes in bracketed tags", () => {
 		expect(parseEpisodeKey("Show (2026) - S01E03 [Bluray-1080p][Opus 2.0][AV1]-Rabbit.mkv")).toEqual({ season: 1, episode: 3 });
 		expect(parseEpisodeKey("Show (2026) [1080p][x265].mkv")).toBeNull();
