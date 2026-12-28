@@ -15,13 +15,38 @@ import {
 import { mapPool } from "../core/concurrency";
 import { Logger } from "../core/logger";
 import { CancelledError, humanSize, run } from "../core/process";
-import type { AppConfig, AudioStreamInfo, AudioTrackType, Job, JobSettings, JobStep, AudioTracksPlan, AudioTracksPlanTrack } from "../core/types";
+import type {
+	AppConfig,
+	AudioStreamInfo,
+	AudioTimingSync,
+	AudioTrackType,
+	Job,
+	JobSettings,
+	JobStep,
+	AudioTracksPlan,
+	AudioTracksPlanTrack,
+	SubtitleTimeMap,
+} from "../core/types";
+import type { Interval } from "../subsearch/cues";
+import { cachedAudioEnvelope } from "../sync/audio-envelope";
 import { detectAudioTrackType, normalizeLanguageGroup, sanitizeLanguageTag } from "../tracks/tracks";
+import { judgeAudioTiming } from "./audio-timing";
 import { resolveUniqueOutputPath } from "./output";
-import { mkvtoolnixProgress } from "./prepare-progress";
+import { ffmpegProgress, mkvtoolnixProgress } from "./prepare-progress";
 import { probeFile } from "./probe";
-import { audioFormatLabel, audioTracksOf, checked, normalizedAudioArgs } from "./release-audio";
-import { durationSeconds, identifyMatroska, type MkvIdentification } from "./repair";
+import {
+	audioFileInfo,
+	audioFormatLabel,
+	audioTracksOf,
+	checked,
+	normalizedAudioArgs,
+	OVERHANG_MS,
+	planAudioSegments,
+	syncedAudioArgs,
+	videoDurationMs,
+} from "./release-audio";
+import { buildAudioTrimArgs, durationSeconds, identifyMatroska, type MkvIdentification } from "./repair";
+import { describeTiming, isIdentityTiming } from "./repair-timing";
 import { releaseLanguageKey, releaseLanguageName } from "./release-subs";
 
 export type AudioTrackChoice = "auto" | "copy" | "encode" | "remove";
@@ -29,6 +54,9 @@ export type AudioTrackAction = "copy" | "encode" | "remove";
 
 const KIND_LABELS: Record<AudioTrackType, string> = { main: "", commentary: "Commentary", descriptive: "Audio Description", karaoke: "Karaoke" };
 const MAX_TRACKS = 64;
+/** A track is moved by at most this much. */
+const MAX_SYNC_OFFSET_MS = 6 * 3_600_000;
+const MAX_SYNC_PIECES = 64;
 
 /** An audio track of a video, with what ffprobe and mkvmerge know of it. `index` is the mkvmerge track ID. */
 export interface AudioTracksFileTrack extends AudioStreamInfo {
@@ -105,6 +133,8 @@ export interface PlannedAudioTrack {
 	position: number | null;
 	trackName: string;
 	isDefault: boolean;
+	/** The track it is lined up with when the job runs. */
+	syncTo?: number;
 }
 
 export interface AudioTracksFilePlan {
@@ -114,6 +144,8 @@ export interface AudioTracksFilePlan {
 	tracks: PlannedAudioTrack[];
 	/** What the job would change, empty when the audio is already as the settings want it. */
 	changes: string[];
+	/** Lining tracks up is the only change, so the job may find nothing to do. */
+	onlySync?: boolean;
 }
 
 function dropReason(reason: AudioDropReason | undefined, kind: AudioTrackType): string {
@@ -127,12 +159,15 @@ function dropReason(reason: AudioDropReason | undefined, kind: AudioTrackType): 
  * What an encode with these settings would do with a video's audio, without
  * touching its video: which tracks it keeps, in which order, which it encodes
  * to Opus, and the names and defaults it gives them. `choices` overrides the
- * settings for every track of a signature.
+ * settings for every track of a signature. `sync` names, per signature, the
+ * signature of the track its tracks are lined up with, which is taken as
+ * correct and so is never moved itself.
  */
 export function planAudioTracks(
 	file: AudioTracksFile,
 	settings: AudioSettings & Pick<JobSettings, "audioEncode">,
 	choices: Record<string, AudioTrackChoice> = {},
+	sync: Record<string, string> = {},
 ): AudioTracksFilePlan {
 	const dropped = new Map<number, AudioDropReason>();
 	const selected = new Set(selectAudioStreams(file.tracks, settings, dropped).map((s) => s.index));
@@ -163,8 +198,15 @@ export function planAudioTracks(
 	);
 	const defaults = audioDefaults(kept.map((t) => ({ language: t.language, trackType: t.kind })));
 	const byId = new Map(decided.map((d) => [d.track.index, d]));
+	const referenceOf = (t: AudioTracksFileTrack): number | undefined => {
+		const wanted = sync[t.signature];
+		if (!wanted || sync[wanted]) return undefined;
+		const reference = file.tracks.find((other) => other.signature === wanted);
+		return reference && reference.index !== t.index ? reference.index : undefined;
+	};
 	const view = (t: AudioTracksFileTrack, position: number | null): PlannedAudioTrack => {
 		const d = byId.get(t.index)!;
+		const syncTo = position === null ? undefined : referenceOf(t);
 		return {
 			trackId: t.index,
 			signature: t.signature,
@@ -179,6 +221,7 @@ export function planAudioTracks(
 			position,
 			trackName: position === null ? t.currentName : audioTrackName(t.kind, t.currentName),
 			isDefault: position === null ? t.isDefault : defaults[position]!,
+			...(syncTo !== undefined ? { syncTo } : {}),
 		};
 	};
 	const tracks = [...kept.map((t, i) => view(t, i)), ...file.tracks.filter((t) => !kept.includes(t)).map((t) => view(t, null))];
@@ -204,7 +247,10 @@ export function planAudioTracks(
 			})(),
 	);
 	if (relabeled.length) changes.push(`${plural(relabeled.length, "track")} renamed or reflagged`);
-	return { path: file.path, name: file.name, tracks, changes };
+	const synced = tracks.filter((p) => p.syncTo !== undefined).length;
+	const onlySync = synced > 0 && !changes.length;
+	if (synced) changes.push(`${plural(synced, "track")} lined up`);
+	return { path: file.path, name: file.name, tracks, changes, ...(onlySync ? { onlySync } : {}) };
 }
 
 /** The job that carries out a file's plan, or null when it changes nothing. */
@@ -228,8 +274,81 @@ export function buildAudioTracksPlan(plan: AudioTracksFilePlan, file: AudioTrack
 					isCommentary: p.kind === "commentary",
 					isVisualImpaired: p.kind === "descriptive",
 					isHearingImpaired: t.isHearingImpaired,
+					...(p.syncTo !== undefined ? { syncTo: p.syncTo } : {}),
 				};
 			}),
+		...(plan.onlySync ? { onlySync: true } : {}),
+	});
+}
+
+/**
+ * The jobs that move the tracks a timing check found off, one per video.
+ * Every track stays as it is, with its codec, name and flags. Only the
+ * chosen ones are moved.
+ */
+export function buildAudioSyncPlans(files: AudioTracksFile[], sync: AudioTimingSync, settings: AudioSettings): AudioTracksPlan[] {
+	const byPath = new Map(files.map((file) => [file.path, file]));
+	return sync.files.flatMap((request) => {
+		const file = byPath.get(request.path);
+		if (!file) throw new Error(`${basename(request.path)} was not read`);
+		const moves = new Map<number, AudioTimingSync["files"][number]["tracks"][number]>();
+		for (const item of request.tracks) {
+			const trackId = Number(item?.trackId);
+			if (!file.tracks.some((t) => t.index === trackId)) throw new Error(`${file.name} has no audio track ${item?.trackId}`);
+			if (moves.has(trackId)) throw new Error(`Audio track ${trackId} of ${file.name} is moved twice`);
+			const map = sanitizeSyncMap(item.map);
+			const removed = sanitizeSyncRemoved(item.removed);
+			if (!isIdentityTiming(map, removed)) moves.set(trackId, { trackId, map, removed });
+		}
+		if (!moves.size) return [];
+		return [
+			sanitizeAudioTracksPlan({
+				targetPath: file.path,
+				replaceTarget: sync.replaceTarget,
+				onlySync: true,
+				tracks: file.tracks.map((t) => {
+					const move = moves.get(t.index);
+					return {
+						trackId: t.index,
+						action: "copy",
+						bitrate: opusBitrateFor(t, settings),
+						language: t.language || "und",
+						trackName: t.currentName,
+						isDefault: t.isDefault,
+						isOriginal: !!t.isOriginal,
+						isCommentary: t.isCommentaryFlag,
+						isVisualImpaired: t.isVisualImpairedFlag,
+						isHearingImpaired: t.isHearingImpaired,
+						...(move ? { syncMap: move.map, ...(move.removed?.length ? { syncRemoved: move.removed } : {}) } : {}),
+					};
+				}),
+			}),
+		];
+	});
+}
+
+function sanitizeSyncMap(raw: unknown): SubtitleTimeMap {
+	const map = raw as SubtitleTimeMap | undefined;
+	const scale = Number(map?.scale);
+	if (!Number.isFinite(scale) || scale < 0.9 || scale > 1.1) throw new Error("Invalid audio speed change");
+	if (!Array.isArray(map?.pieces) || !map.pieces.length || map.pieces.length > MAX_SYNC_PIECES) throw new Error("Invalid audio shift");
+	const pieces = map.pieces.map((piece) => ({ fromMs: Math.round(Number(piece?.fromMs)), offsetMs: Math.round(Number(piece?.offsetMs)) }));
+	for (const [index, piece] of pieces.entries()) {
+		if (!Number.isFinite(piece.fromMs) || !Number.isFinite(piece.offsetMs) || piece.fromMs < 0 || Math.abs(piece.offsetMs) > MAX_SYNC_OFFSET_MS)
+			throw new Error("Invalid audio shift");
+		if (index === 0 ? piece.fromMs !== 0 : piece.fromMs <= pieces[index - 1]!.fromMs) throw new Error("Invalid audio shift");
+	}
+	return { scale, pieces };
+}
+
+function sanitizeSyncRemoved(raw: unknown): Interval[] {
+	if (raw === undefined) return [];
+	if (!Array.isArray(raw) || raw.length > MAX_SYNC_PIECES) throw new Error("Invalid audio parts to leave out");
+	return raw.map((item) => {
+		const startMs = Math.round(Number(item?.startMs));
+		const endMs = Math.round(Number(item?.endMs));
+		if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) throw new Error("Invalid audio parts to leave out");
+		return { startMs, endMs };
 	});
 }
 
@@ -244,6 +363,11 @@ export function sanitizeAudioTracksPlan(raw: AudioTracksPlan): AudioTracksPlan {
 		seen.add(trackId);
 		const bitrate = Number(t.bitrate);
 		if (t.action === "encode" && !(bitrate >= 6 && bitrate <= 1024)) throw new Error(`Invalid Opus bitrate for track ${trackId}`);
+		const syncMap = t.syncMap === undefined ? undefined : sanitizeSyncMap(t.syncMap);
+		const syncRemoved = syncMap ? sanitizeSyncRemoved(t.syncRemoved) : [];
+		const syncTo = syncMap || t.syncTo === undefined ? undefined : Number(t.syncTo);
+		if (syncTo !== undefined && (!Number.isInteger(syncTo) || syncTo < 0 || syncTo === trackId))
+			throw new Error(`Invalid track to line audio ${trackId} up with`);
 		return {
 			trackId,
 			action: t.action === "encode" ? "encode" : "copy",
@@ -255,12 +379,16 @@ export function sanitizeAudioTracksPlan(raw: AudioTracksPlan): AudioTracksPlan {
 			isCommentary: !!t.isCommentary,
 			isVisualImpaired: !!t.isVisualImpaired,
 			isHearingImpaired: !!t.isHearingImpaired,
+			...(syncTo !== undefined ? { syncTo } : {}),
+			...(syncMap ? { syncMap, ...(syncRemoved.length ? { syncRemoved } : {}) } : {}),
 		};
 	});
-	return { targetPath: raw.targetPath, tracks, replaceTarget: raw.replaceTarget !== false };
+	const syncing = tracks.some((t) => t.syncTo !== undefined || t.syncMap);
+	return { targetPath: raw.targetPath, tracks, replaceTarget: raw.replaceTarget !== false, ...(raw.onlySync && syncing ? { onlySync: true } : {}) };
 }
 
 export function describeAudioTracksPlan(plan: AudioTracksPlan): string {
+	if (plan.onlySync) return "Lining up audio tracks";
 	const encoded = plan.tracks.filter((t) => t.action === "encode").length;
 	return encoded ? `Encoding ${encoded} audio track(s) to Opus` : "Reordering and renaming audio tracks";
 }
@@ -285,13 +413,14 @@ export async function scanAudioTracks(
 	paths: string[],
 	settings: AudioSettings & Pick<JobSettings, "audioEncode">,
 	choices: Record<string, AudioTrackChoice>,
+	sync: Record<string, string> = {},
 	signal?: AbortSignal,
 ): Promise<AudioTracksScan> {
 	const files = new Map<string, AudioTracksFile>();
 	await mapPool(paths, 4, async (path) => {
 		files.set(path, await inspectAudioTracksFile(path, settings, signal));
 	});
-	const plans = paths.map((path) => planAudioTracks(files.get(path)!, settings, choices));
+	const plans = paths.map((path) => planAudioTracks(files.get(path)!, settings, choices, sync));
 	const types = new Map<string, AudioTracksType & { order: number }>();
 	for (const plan of plans) {
 		for (const t of plan.tracks) {
@@ -347,47 +476,95 @@ function trackOptions(id: number, t: AudioTracksPlanTrack, withLanguage: boolean
 	];
 }
 
-/** mkvmerge writing the video with only the planned audio, copied from it or read from the encoded files, in the planned order. */
+/**
+ * mkvmerge writing the video with only the planned audio, in the planned
+ * order. A track is copied from the video, or read from its file in `files`
+ * when it was encoded, rebuilt or cut. `delays` moves a track by that many
+ * milliseconds as it is copied.
+ */
 export function buildAudioTracksMkvmergeArgs(options: {
 	outputPath: string;
 	plan: AudioTracksPlan;
 	target: MkvIdentification;
-	encoded: Map<number, string>;
+	files: Map<number, string>;
+	delays?: Map<number, number>;
 }): string[] {
-	const { outputPath, plan, target, encoded } = options;
+	const { outputPath, plan, target, files, delays = new Map<number, number>() } = options;
 	const tracks = target.tracks ?? [];
-	const copied = plan.tracks.filter((t) => t.action === "copy");
-	const files = plan.tracks.filter((t) => t.action === "encode");
+	const missing = plan.tracks.find((t) => t.action === "encode" && !files.has(t.trackId));
+	if (missing) throw new Error(`Encoded audio for track ${missing.trackId} is missing`);
+	const copied = plan.tracks.filter((t) => !files.has(t.trackId));
+	const read = plan.tracks.filter((t) => files.has(t.trackId));
 	const order = [
 		...tracks.filter((t) => t.type === "video").map((t) => `0:${t.id}`),
-		...plan.tracks.map((t) => (t.action === "copy" ? `0:${t.trackId}` : `${files.indexOf(t) + 1}:0`)),
+		...plan.tracks.map((t) => (files.has(t.trackId) ? `${read.indexOf(t) + 1}:0` : `0:${t.trackId}`)),
 		...tracks.filter((t) => t.type !== "video" && t.type !== "audio").map((t) => `0:${t.id}`),
 	];
+	const delay = (id: number, t: AudioTracksPlanTrack) => (delays.get(t.trackId) ? ["--sync", `${id}:${delays.get(t.trackId)}`] : []);
 	const args = ["mkvmerge", "--gui-mode", "-o", outputPath, "--track-order", order.join(",")];
 	args.push(...(copied.length ? ["--audio-tracks", copied.map((t) => t.trackId).join(",")] : ["--no-audio"]));
-	for (const t of copied) args.push(...trackOptions(t.trackId, t, false));
+	for (const t of copied) args.push(...delay(t.trackId, t), ...trackOptions(t.trackId, t, false));
 	args.push(plan.targetPath);
-	for (const t of files) {
-		const file = encoded.get(t.trackId);
-		if (!file) throw new Error(`Encoded audio for track ${t.trackId} is missing`);
-		args.push("--no-track-tags", ...trackOptions(0, t, true), file);
-	}
+	for (const t of read) args.push("--no-chapters", "--no-global-tags", "--no-track-tags", ...delay(0, t), ...trackOptions(0, t, true), files.get(t.trackId)!);
 	return args;
 }
 
-/** Encodes, removes, reorders and renames a video's audio tracks as its plan says, copying the video and everything else. */
+/** ffmpeg copying one audio track up to `endSeconds` without encoding it, for the codecs mkvmerge cannot split, such as FLAC. */
+export function audioCutArgs(path: string, audioOrder: number, endSeconds: number, outputPath: string): string[] {
+	return [
+		"ffmpeg",
+		"-hide_banner",
+		"-loglevel",
+		"error",
+		"-y",
+		"-i",
+		path,
+		"-map",
+		`0:a:${audioOrder}`,
+		"-map_chapters",
+		"-1",
+		"-map_metadata",
+		"-1",
+		"-c",
+		"copy",
+		"-t",
+		endSeconds.toFixed(3),
+		outputPath,
+	];
+}
+
+interface TrackTiming {
+	map: SubtitleTimeMap;
+	removed: Interval[];
+}
+
+/** A track that only starts at another time is copied with a delay. Any other change means rebuilding it. */
+function delayOf(timing: TrackTiming): number | null {
+	return timing.map.scale === 1 && timing.map.pieces.length === 1 && !timing.removed.length ? Math.round(timing.map.pieces[0]!.offsetMs) : null;
+}
+
+/**
+ * Encodes, removes, reorders and renames a video's audio tracks as its plan
+ * says, copying the video and everything else. A track to line up with
+ * another is compared with it first. One that only starts at another time
+ * keeps its codec and is copied with a delay, cut where the video ends when
+ * the delay pushes it past that. One with a speed change or a cut is rebuilt
+ * on the video's timeline and encoded to Opus.
+ */
 export async function runAudioTracksJob(job: Job, config: AppConfig, updateJob: (partial: Partial<Job>) => void, signal?: AbortSignal): Promise<void> {
 	if (!job.audioTracksPlan) throw new Error("Audio job has no plan");
 	const plan = sanitizeAudioTracksPlan(job.audioTracksPlan);
 	const tempDir = join(config.tempDir, job.id);
 	mkdirSync(tempDir, { recursive: true });
 	const stagePath = join(dirname(plan.targetPath), `.rabbit-audio-${job.id}.mkv`);
+	const syncing = plan.tracks.some((t) => t.syncTo !== undefined || t.syncMap);
 	const steps: JobStep[] = [
 		{ label: "Inspect files", status: "pending", progress: 0 },
-		{ label: "Encode audio", status: "pending", progress: 0 },
+		...(syncing ? [{ label: "Align timing", status: "pending" as const, progress: 0 }] : []),
+		{ label: syncing ? "Prepare audio" : "Encode audio", status: "pending", progress: 0 },
 		{ label: "Stream-copy remux", status: "pending", progress: 0 },
 	];
-	const [S_INSPECT, S_ENCODE, S_MUX] = [0, 1, 2];
+	const [S_INSPECT, S_ALIGN, S_ENCODE, S_MUX] = syncing ? [0, 1, 2, 3] : [0, -1, 1, 2];
 	const setStep = (index: number, partial: Partial<JobStep>) => {
 		const step = steps[index]!;
 		if (partial.status === "active" && !step.startedAt) step.startedAt = Date.now();
@@ -417,28 +594,141 @@ export async function runAudioTracksJob(job: Job, config: AppConfig, updateJob: 
 		for (const t of plan.tracks) if (!audio.some((a) => a.id === t.trackId)) throw new Error(`The video no longer has audio track ${t.trackId}`);
 		setStep(S_INSPECT, { status: "done", progress: 100, detail: `${plan.tracks.length} of ${audio.length} audio track(s) kept` });
 
-		const toEncode = plan.tracks.filter((t) => t.action === "encode");
+		const nameOf = (t: AudioTracksPlanTrack) => `${t.language} track ${t.trackId}`;
+		const orderOf = (trackId: number) => audio.findIndex((a) => a.id === trackId);
+		const warnings: string[] = [];
+		const timings = new Map<number, TrackTiming>();
+		if (syncing) {
+			if (audio.length !== probe.audioStreams.length) throw new Error("mkvmerge and ffprobe see a different number of audio tracks");
+			setStep(S_ALIGN, { status: "active", progress: 5, detail: "Comparing the audio tracks" });
+			const envelope = (order: number) => cachedAudioEnvelope(plan.targetPath, probe.audioStreams[order]!.index, config.tempDir, signal);
+			const toSync = plan.tracks.filter((t) => t.syncTo !== undefined || t.syncMap);
+			const details: string[] = [];
+			for (const [n, t] of toSync.entries()) {
+				checkCancelled();
+				const name = nameOf(t);
+				let timing: TrackTiming | null = null;
+				if (t.syncMap) timing = { map: t.syncMap, removed: t.syncRemoved ?? [] };
+				else {
+					const reference = orderOf(t.syncTo!);
+					if (reference < 0) throw new Error(`The video no longer has audio track ${t.syncTo}`);
+					const order = orderOf(t.trackId);
+					const judged = judgeAudioTiming(
+						await envelope(reference),
+						await envelope(order),
+						probe.audioStreams[reference]!.delayMs,
+						probe.audioStreams[order]!.delayMs,
+					);
+					checkCancelled();
+					if (judged.status === "off" && judged.map) timing = { map: judged.map, removed: judged.removed ?? [] };
+					else if (judged.status !== "synced") {
+						const why = judged.note ?? "Its timing cannot be judged";
+						warnings.push(`Left ${name} as it is: ${why.charAt(0).toLowerCase()}${why.slice(1)}`);
+						details.push(`${name} does not match`);
+						continue;
+					}
+				}
+				if (timing && !isIdentityTiming(timing.map, timing.removed)) {
+					timings.set(t.trackId, timing);
+					details.push(`${name} moving by ${describeTiming(timing.map, timing.removed)}`);
+				} else details.push(`${name} already lines up`);
+				setStep(S_ALIGN, { progress: Math.round(((n + 1) / toSync.length) * 100) });
+			}
+			for (const warning of warnings) Logger.warn(`[audio] ${warning}`);
+			const detail = details.join(", ");
+			setStep(S_ALIGN, { status: "done", progress: 100, detail: detail.charAt(0).toUpperCase() + detail.slice(1) });
+			if (plan.onlySync && !timings.size) {
+				if (warnings.length) throw new Error(warnings.join(". "));
+				setStep(S_ENCODE, { status: "done", progress: 100, detail: "Nothing to move" });
+				setStep(S_MUX, { status: "done", progress: 100, detail: "The video was left as it is" });
+				updateJob({ status: "done", currentStage: "Complete", progress: 100, outputFilename: plan.targetPath, finishedAt: Date.now() });
+				Logger.info(`[audio] Every track of ${basename(plan.targetPath)} already lines up`);
+				return;
+			}
+		}
+
+		const videoEndMs = videoDurationMs(targetId);
+		const files = new Map<number, string>();
+		const delays = new Map<number, number>();
+		const work = plan.tracks.filter((t) => t.action === "encode" || timings.has(t.trackId));
+		let encodedCount = 0;
+		let cutCount = 0;
 		setStep(S_ENCODE, { status: "active", progress: 0 });
 		updateJob({ status: "encoding_audio" });
-		const encoded = new Map<number, string>();
-		for (const [n, t] of toEncode.entries()) {
+		for (const [n, t] of work.entries()) {
 			checkCancelled();
-			const order = audio.findIndex((a) => a.id === t.trackId);
-			const name = `${t.language} track ${t.trackId}`;
+			const order = orderOf(t.trackId);
+			const name = nameOf(t);
+			const timing = timings.get(t.trackId);
+			const share = (part: number) => Math.round(((n + part) / work.length) * 100);
+			const delay = timing ? delayOf(timing) : null;
+			if (t.action === "copy" && delay !== null) {
+				delays.set(t.trackId, delay);
+				const lastsMs = audio[order]!.durationMs || Math.round(durationSeconds(targetId) * 1000);
+				const endsMs = (probe.audioStreams[order]?.delayMs ?? 0) + lastsMs + delay;
+				if (delay > 0 && videoEndMs > 0 && endsMs > videoEndMs + OVERHANG_MS) {
+					if (delay >= videoEndMs) throw new Error(`None of ${name} falls inside the video once it is moved`);
+					const cut = join(tempDir, `audio_${t.trackId}.cut.mka`);
+					setStep(S_ENCODE, { progress: share(0), detail: `Ending ${name} with the video` });
+					const endSeconds = (videoEndMs - delay) / 1000;
+					const split = await run(buildAudioTrimArgs(plan.targetPath, t.trackId, endSeconds, cut), { signal });
+					checkCancelled();
+					if ((split.code !== 0 && split.code !== 1) || !existsSync(cut)) {
+						rmSync(cut, { force: true });
+						await checked(audioCutArgs(plan.targetPath, order, endSeconds, cut), `Ending ${name} with the video`, signal);
+					}
+					files.set(t.trackId, cut);
+					cutCount++;
+				}
+				continue;
+			}
 			const flac = join(tempDir, `audio_${t.trackId}.flac`);
 			const opus = join(tempDir, `audio_${t.trackId}.opus`);
-			setStep(S_ENCODE, { progress: Math.round((n / toEncode.length) * 100), detail: `Decoding ${name}` });
+			const bitrate =
+				t.bitrate >= 6
+					? t.bitrate
+					: opusBitrateFor({ channelLayout: probe.audioStreams[order]?.channelLayout ?? "", channels: audio[order]!.channels }, job.settings);
+			setStep(S_ENCODE, { progress: share(0), detail: `Decoding ${name}` });
 			await checked(normalizedAudioArgs(plan.targetPath, order, probe.audioStreams[order]?.delayMs ?? 0, flac), `Decoding ${name}`, signal);
-			setStep(S_ENCODE, { progress: Math.round(((n + 0.4) / toEncode.length) * 100), detail: `Encoding ${name} to Opus at ${t.bitrate} kbps` });
-			await checked(opusencArgs(flac, opus, t.bitrate, job.settings), `Encoding ${name}`, signal);
-			rmSync(flac, { force: true });
-			encoded.set(t.trackId, opus);
+			let source = flac;
+			if (timing) {
+				const info = await audioFileInfo(flac, signal);
+				if (!info.sampleRate) throw new Error(`Could not read the sample rate of ${name}`);
+				const segments = planAudioSegments(timing.map, timing.removed, info.durationMs || audio[order]!.durationMs, videoEndMs || Infinity);
+				if (!segments.length) throw new Error(`None of ${name} falls inside the video once it is moved`);
+				source = join(tempDir, `audio_${t.trackId}.synced.flac`);
+				const placedMs = segments.reduce((sum, s) => sum + (s.sourceEndMs - s.sourceStartMs) * timing.map.scale, 0);
+				setStep(S_ENCODE, { progress: share(0.2), detail: `Placing ${name} on the video's timeline` });
+				await checked(syncedAudioArgs(flac, source, segments, timing.map.scale, info.sampleRate), `Moving ${name}`, signal, (line) => {
+					const done = ffmpegProgress(line, placedMs / 1000);
+					if (done !== null) setStep(S_ENCODE, { progress: share(0.2 + done * 0.3) });
+				});
+				rmSync(flac, { force: true });
+			}
+			setStep(S_ENCODE, { progress: share(timing ? 0.5 : 0.4), detail: `Encoding ${name} to Opus at ${bitrate} kbps` });
+			await checked(opusencArgs(source, opus, bitrate, job.settings), `Encoding ${name}`, signal);
+			rmSync(source, { force: true });
+			files.set(t.trackId, opus);
+			encodedCount++;
 		}
-		setStep(S_ENCODE, { status: "done", progress: 100, detail: toEncode.length ? `${toEncode.length} encoded to Opus` : "Nothing to encode" });
+		if (warnings.length) updateJob({ warning: warnings.join(". ") });
+		const delayed = delays.size - cutCount;
+		setStep(S_ENCODE, {
+			status: "done",
+			progress: 100,
+			detail:
+				[
+					encodedCount ? `${encodedCount} encoded to Opus` : "",
+					delayed ? `${delayed} copied with a delay` : "",
+					cutCount ? `${cutCount} copied with a delay and ended with the video` : "",
+				]
+					.filter(Boolean)
+					.join(", ") || "Nothing to encode",
+		});
 
 		setStep(S_MUX, { status: "active", progress: 0, detail: "Copying streams without video encoding" });
 		updateJob({ status: "muxing" });
-		const merged = await run(buildAudioTracksMkvmergeArgs({ outputPath: stagePath, plan, target: targetId, encoded }), {
+		const merged = await run(buildAudioTracksMkvmergeArgs({ outputPath: stagePath, plan, target: targetId, files, delays }), {
 			signal,
 			onStdoutLine: (line) => {
 				const percent = mkvtoolnixProgress(line);

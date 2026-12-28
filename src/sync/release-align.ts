@@ -122,6 +122,17 @@ export function splitPoints(target: Float32Array, source: Float32Array, lagA: nu
 	return { s1: from + s1, s2: from + s2 };
 }
 
+function windowsOf(target: Float32Array): Array<{ from: number; to: number }> {
+	const windows: Array<{ from: number; to: number }> = [];
+	for (let from = 0; from + MIN_WINDOW <= target.length; from += STEP) windows.push({ from, to: Math.min(from + WINDOW, target.length) });
+	return windows;
+}
+
+/** How well the source matches the target at one lag, measured as an alignment's confidence is: the median correlation of the target's windows. */
+export function matchAtLag(target: Float32Array, source: Float32Array, lag: number): number {
+	return median(windowsOf(target).map((w) => Math.max(0, correlationAt(target, source, lag, w.from, w.to))));
+}
+
 /**
  * Lines a source's audio envelope up with a target's, allowing parts of
  * either to be missing in the other, and a frame rate change.
@@ -147,8 +158,7 @@ export function alignEnvelopes(target: Float32Array, source: Float32Array, optio
 		}
 	}
 
-	const windows: Array<{ from: number; to: number }> = [];
-	for (let from = 0; from + MIN_WINDOW <= target.length; from += STEP) windows.push({ from, to: Math.min(from + WINDOW, target.length) });
+	const windows = windowsOf(target);
 	if (!windows.length) return NO_MATCH;
 
 	const found: Array<{ lag: number; score: number }> = [];

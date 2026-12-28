@@ -1,4 +1,8 @@
 import type {
+	AudioTimingFile,
+	AudioTimingReference,
+	AudioTimingSync,
+	AudioTimingTrack,
 	RepairAuditAudioMetadata,
 	RepairAuditFile,
 	RepairAuditLanguage,
@@ -23,6 +27,8 @@ import {
 	trimRepairAuditTracks,
 	checkRepairAuditTiming,
 	syncRepairAuditSubtitles,
+	checkAudioTiming,
+	syncAudioTiming,
 } from "../api/client";
 import { describeTimeMap, IDENTITY_TIME_MAP, isIdentityTimeMap, timingPatterns, withExtraShift } from "./audit-timing";
 import { buttonById, byId } from "../shared/dom";
@@ -333,6 +339,7 @@ function renderAudit(): void {
 		.join("");
 	renderOverruns();
 	renderTiming();
+	renderAudioTiming();
 	renderLanguages();
 	renderFonts();
 	renderFileList();
@@ -957,6 +964,329 @@ async function queueSubtitleSync(): Promise<void> {
 	}
 }
 
+/** Audio timing results by file path, once a check ran. */
+let audioTiming: Map<string, AudioTimingFile> | null = null;
+let audioTimingRun: AbortController | null = null;
+let audioTimingChecked = 0;
+let audioTimingTotal = 0;
+let audioTimingError = "";
+let audioTimingOpen = false;
+/** Audio tracks ticked to move, as `path\nid`. */
+const audioTimingChosen = new Set<string>();
+/** Extra shift the user typed per audio track, in milliseconds. */
+const audioTimingExtra = new Map<string, number>();
+/** The track the others are compared with: "first", or "language:<language>" for the first track of it. Kept across audits. */
+let audioTimingReferenceChoice = "first";
+
+function audioTimingReference(): AudioTimingReference {
+	return audioTimingReferenceChoice.startsWith("language:") ? { language: audioTimingReferenceChoice.slice("language:".length) } : {};
+}
+
+/** Files of the audit with more than one audio track, which is what a check compares. */
+function audioTimingFiles(): RepairAuditFile[] {
+	return (audit?.files ?? []).filter((file) => !queuedPaths.has(file.path) && file.tracks.filter((track) => track.type === "audio").length > 1);
+}
+
+/** Languages of the audio tracks in the audit, the most common first. Tags of one language, such as en and eng, count as one. */
+function audioTimingLanguages(): string[] {
+	const byName = new Map<string, { tag: string; files: number }>();
+	for (const file of audit?.files ?? []) {
+		const seen = new Map<string, string>();
+		for (const track of file.tracks)
+			if (track.type === "audio" && track.language && track.language !== "und") seen.set(languageName(track.language), track.language);
+		for (const [name, tag] of seen) byName.set(name, { tag: byName.get(name)?.tag ?? tag, files: (byName.get(name)?.files ?? 0) + 1 });
+	}
+	return [...byName.values()].sort((a, b) => b.files - a.files || a.tag.localeCompare(b.tag)).map((language) => language.tag);
+}
+
+function audioTimingReferenceSelect(disabled: boolean): string {
+	const languages = audioTimingLanguages();
+	if (audioTimingReferenceChoice.startsWith("language:") && !languages.includes(audioTimingReferenceChoice.slice("language:".length)))
+		audioTimingReferenceChoice = "first";
+	const options = [["first", "First audio track"], ...languages.map((language) => [`language:${language}`, `First ${languageName(language)} track`])];
+	return `<label class="repair-audit-save-mode" title="The track you know is in sync with the picture. Every other audio track of the video is compared with it. A video without such a track is compared with its first audio track.">Compare with
+		<select class="select-input" id="repair-audit-audio-timing-reference" ${disabled ? "disabled" : ""}>
+			${options.map(([value, label]) => `<option value="${escapeHtml(value!)}" ${value === audioTimingReferenceChoice ? "selected" : ""}>${escapeHtml(label!)}</option>`).join("")}
+		</select>
+	</label>`;
+}
+
+function resetAudioTiming(): void {
+	audioTimingRun?.abort();
+	audioTimingRun = null;
+	audioTiming = null;
+	audioTimingChecked = 0;
+	audioTimingTotal = 0;
+	audioTimingError = "";
+	audioTimingOpen = false;
+	audioTimingChosen.clear();
+	audioTimingExtra.clear();
+	byId("repair-audit-audio-timing").innerHTML = "";
+}
+
+/** Tracks worth showing: everything that does not plainly line up with its reference. */
+function audioTimingRows(): Array<{ file: RepairAuditFile; track: AudioTimingTrack }> {
+	if (!audioTiming || !audit) return [];
+	return audit.files.flatMap((file) => {
+		const result = audioTiming!.get(file.path);
+		if (!result || queuedPaths.has(file.path)) return [];
+		return result.tracks.filter((track) => track.status === "off" || track.status === "unsure").map((track) => ({ file, track }));
+	});
+}
+
+/** What a ticked track is moved by: what the check found when it is off, plus any extra shift. */
+function chosenAudioMove(path: string, track: AudioTimingTrack): AudioTimingSync["files"][number]["tracks"][number] | null {
+	const key = timingKey(path, track.id);
+	if (!audioTimingChosen.has(key)) return null;
+	const found = track.status === "off" && track.map;
+	const map = withExtraShift(found ? track.map! : IDENTITY_TIME_MAP, audioTimingExtra.get(key) ?? 0);
+	if (isIdentityTimeMap(map)) return null;
+	return { trackId: track.id, map, ...(found && track.removed?.length ? { removed: track.removed } : {}) };
+}
+
+function chosenAudioTimingFiles(): AudioTimingSync["files"] {
+	const byPath = new Map<string, AudioTimingSync["files"][number]["tracks"]>();
+	for (const { file, track } of audioTimingRows()) {
+		const move = chosenAudioMove(file.path, track);
+		if (move) byPath.set(file.path, [...(byPath.get(file.path) ?? []), move]);
+	}
+	return [...byPath].map(([path, tracks]) => ({ path, tracks }));
+}
+
+function audioTimingQueueLabel(): string {
+	const files = chosenAudioTimingFiles();
+	const tracks = files.reduce((sum, file) => sum + file.tracks.length, 0);
+	return tracks ? `Move ${tracks} track${tracks === 1 ? "" : "s"} in ${files.length} file${files.length === 1 ? "" : "s"}` : "Tick tracks to move";
+}
+
+function audioTimingRow(file: RepairAuditFile, track: AudioTimingTrack): string {
+	const key = timingKey(file.path, track.id);
+	const name = [track.language, track.title && track.title !== track.format ? track.title : "", track.format].filter(Boolean).join(" ");
+	let change = "Unsure";
+	if (track.status === "off" && track.map) change = `Move ${describeTimeMap(track.map)}`;
+	else if (track.map) change = `Maybe ${describeTimeMap(track.map)}`;
+	const match = track.matchBefore !== undefined && track.matchAfter !== undefined ? `match ${percent(track.matchBefore)} -> ${percent(track.matchAfter)}` : "";
+	const extra = (audioTimingExtra.get(key) ?? 0) / 1000;
+	return `<div class="repair-audit-timing-row is-${track.status}">
+		<label class="repair-audit-timing-pick">
+			<input type="checkbox" data-audit-audio-timing-track="${escapeHtml(key)}" ${audioTimingChosen.has(key) ? "checked" : ""} ${queueingGroup ? "disabled" : ""}>
+			<strong title="${escapeHtml(file.filename)}">${escapeHtml(shortFileName(file.filename))}</strong>
+			<span>${escapeHtml(name)}</span>
+		</label>
+		<span class="repair-audit-timing-change">${escapeHtml(change)}</span>
+		${match ? `<span class="repair-audit-language-count" title="How well the track matches the reference as it is, and once moved.">${escapeHtml(match)}</span>` : ""}
+		<label class="repair-audit-timing-extra" title="Moves the track this much more. Negative plays it earlier.">Extra
+			<input class="num-input" type="number" step="0.05" value="${extra || 0}" data-audit-audio-timing-extra="${escapeHtml(key)}" ${queueingGroup ? "disabled" : ""}> s
+		</label>
+		${track.note ? `<small>${escapeHtml(track.note)}</small>` : ""}
+	</div>`;
+}
+
+function audioTimingStatusText(): string {
+	if (audioTimingRun)
+		return `Checking ${audioTimingChecked} of ${audioTimingTotal} files. The audio of every track is read, so this takes a while. No file changes.`;
+	if (audioTimingError) return audioTimingError;
+	if (!audioTiming) return "Nothing changes until you queue a fix.";
+	const results = [...audioTiming.values()];
+	const failed = results.filter((file) => file.error).length;
+	const tracks = results.flatMap((file) => file.tracks.filter((track) => track.status !== "reference"));
+	const synced = tracks.filter((track) => track.status === "synced").length;
+	const failedText = failed ? ` ${failed} file${failed === 1 ? "" : "s"} could not be checked.` : "";
+	return `${synced} of ${tracks.length} audio track${tracks.length === 1 ? "" : "s"} line up with their reference.${failedText}`;
+}
+
+/** Checking that the audio tracks of each video line up with one another, and moving the ones that do not. */
+function renderAudioTiming(): void {
+	const container = byId("repair-audit-audio-timing");
+	const files = audioTimingFiles();
+	if (!audit?.files.some((file) => file.tracks.filter((track) => track.type === "audio").length > 1)) {
+		container.innerHTML = "";
+		return;
+	}
+	const previous = container.querySelector("details");
+	if (previous) audioTimingOpen = previous.open;
+	const rows = audioTimingRows();
+	const off = rows.filter((row) => row.track.status === "off").length;
+	const shown = (file: RepairAuditFile) => !queuedPaths.has(file.path);
+	const failed = audit.files.filter((file) => audioTiming?.get(file.path)?.error && shown(file));
+	const fellBack = audit.files.filter((file) => audioTiming?.get(file.path)?.referenceNote && shown(file));
+	const patterns = timingPatterns(rows.map((row) => row.track));
+	const note = !audioTiming
+		? "Check whether the audio tracks line up with one another"
+		: off
+			? `${off} track${off === 1 ? "" : "s"} off`
+			: "No track needs moving";
+	const busy = queueingGroup || !!audioTimingRun;
+	container.innerHTML = `<details class="settings-subsection repair-audit-timing"${audioTimingOpen || (audioTiming && rows.length) ? " open" : ""}>
+		<summary>Audio timing <span class="hdr-note">${escapeHtml(note)}</span></summary>
+		<div class="settings-subsection-body">
+			<p class="repair-audit-fonts-note">Every audio track of a video is compared with a reference track, which is taken as in sync with the picture. Music and effects are the same in every dub, so tracks in different languages can be compared. A track is only offered a move when it matches the reference and matches it better once moved. A track that only starts too early or too late keeps its codec. One with a speed change or a cut is rebuilt and encoded to Opus.</p>
+			<div class="repair-audit-language-actions">
+				<span class="repair-audit-fonts-stored">${escapeHtml(audioTimingStatusText())}</span>
+				${audioTimingReferenceSelect(busy)}
+				<button class="btn btn-ghost btn-sm" type="button" data-audit-check-audio-timing ${files.length && !queueingGroup ? "" : "disabled"}>${audioTimingRun ? "Cancel" : audioTiming ? "Check again" : "Check timing"}</button>
+			</div>
+			${patterns.length ? `<p class="repair-audit-fonts-note">The same change in several files: ${patterns.map((p) => `${escapeHtml(p.label)} in ${p.count} files`).join(", ")}.</p>` : ""}
+			${rows.length ? `<div class="repair-audit-timing-list">${rows.map(({ file, track }) => audioTimingRow(file, track)).join("")}</div>` : ""}
+			${fellBack.length ? `<p class="repair-audit-fonts-note">${fellBack.map((file) => `${escapeHtml(shortFileName(file.filename))}: ${escapeHtml(audioTiming!.get(file.path)!.referenceNote!)}`).join("<br>")}</p>` : ""}
+			${failed.length ? `<p class="repair-audit-fonts-note">${failed.map((file) => `${escapeHtml(shortFileName(file.filename))}: ${escapeHtml(audioTiming!.get(file.path)!.error!)}`).join("<br>")}</p>` : ""}
+			${
+				rows.length
+					? `<div class="repair-audit-language-actions">
+				<button class="btn btn-ghost btn-sm" type="button" data-audit-audio-timing-select-off ${off && !busy ? "" : "disabled"}>Select tracks that are off</button>
+				<button class="btn btn-ghost btn-sm" type="button" data-audit-audio-timing-clear ${audioTimingChosen.size && !busy ? "" : "disabled"}>Clear</button>
+				<label class="repair-audit-save-mode">Save changes to
+					<select class="select-input" id="repair-audit-audio-timing-save-mode" ${busy ? "disabled" : ""}>
+						<option value="existing" selected>Existing MKV files</option>
+						<option value="copies">New .audio.mkv copies</option>
+					</select>
+				</label>
+				<button class="btn btn-primary btn-sm" type="button" data-audit-sync-audio ${chosenAudioTimingFiles().length && !busy ? "" : "disabled"}>${audioTimingQueueLabel()}</button>
+			</div>`
+					: ""
+			}
+		</div>
+	</details>`;
+}
+
+async function checkAudioTimingOfAudit(): Promise<void> {
+	if (audioTimingRun) {
+		audioTimingRun.abort();
+		return;
+	}
+	if (!audit) return;
+	const currentAudit = audit;
+	const controller = new AbortController();
+	const paths = audioTimingFiles().map((file) => file.path);
+	const results = new Map<string, AudioTimingFile>();
+	const reference = audioTimingReference();
+	audioTimingRun = controller;
+	audioTimingChecked = 0;
+	audioTimingTotal = paths.length;
+	audioTimingError = "";
+	audioTimingOpen = true;
+	audioTiming = null;
+	audioTimingChosen.clear();
+	audioTimingExtra.clear();
+	renderAudioTiming();
+	try {
+		for (let offset = 0; offset < paths.length; offset += 2) {
+			const batch = await checkAudioTiming(paths.slice(offset, offset + 2), reference, controller.signal);
+			if (audit !== currentAudit) return;
+			for (const file of batch.files) results.set(file.path, file);
+			audioTimingChecked = Math.min(paths.length, offset + 2);
+			renderAudioTiming();
+		}
+		audioTiming = results;
+		for (const [path, file] of results) for (const track of file.tracks) if (track.status === "off") audioTimingChosen.add(timingKey(path, track.id));
+	} catch (error) {
+		if (audit === currentAudit && !controller.signal.aborted) audioTimingError = errorMessage(error);
+	} finally {
+		if (audioTimingRun === controller) audioTimingRun = null;
+		if (audit === currentAudit) renderAudioTiming();
+	}
+}
+
+export function handleRepairAuditAudioTimingClick(event: MouseEvent): void {
+	if (queueingGroup || !audit) return;
+	const target = event.target instanceof Element ? event.target : null;
+	if (target?.closest("[data-audit-check-audio-timing]")) {
+		void checkAudioTimingOfAudit();
+		return;
+	}
+	if (audioTimingRun) return;
+	if (target?.closest("[data-audit-audio-timing-select-off]")) {
+		for (const { file, track } of audioTimingRows()) if (track.status === "off") audioTimingChosen.add(timingKey(file.path, track.id));
+		renderAudioTiming();
+	}
+	if (target?.closest("[data-audit-audio-timing-clear]")) {
+		audioTimingChosen.clear();
+		renderAudioTiming();
+	}
+	if (target?.closest("[data-audit-sync-audio]")) void queueAudioSync();
+}
+
+/** Keeps the queue button in step without redrawing, so typing in a field keeps its focus. */
+function refreshAudioTimingActions(): void {
+	const container = byId("repair-audit-audio-timing");
+	const button = container.querySelector<HTMLButtonElement>("[data-audit-sync-audio]");
+	if (button) {
+		button.textContent = audioTimingQueueLabel();
+		button.disabled = !chosenAudioTimingFiles().length || queueingGroup || !!audioTimingRun;
+	}
+	const clear = container.querySelector<HTMLButtonElement>("[data-audit-audio-timing-clear]");
+	if (clear) clear.disabled = !audioTimingChosen.size || queueingGroup || !!audioTimingRun;
+}
+
+export function handleRepairAuditAudioTimingChange(event: Event): void {
+	if (event.target instanceof HTMLSelectElement && event.target.id === "repair-audit-audio-timing-reference") {
+		audioTimingReferenceChoice = event.target.value;
+		return;
+	}
+	const input = event.target instanceof HTMLInputElement ? event.target : null;
+	if (!input || queueingGroup) return;
+	const pick = input.dataset.auditAudioTimingTrack;
+	if (pick !== undefined) {
+		if (input.checked) audioTimingChosen.add(pick);
+		else audioTimingChosen.delete(pick);
+		refreshAudioTimingActions();
+	}
+}
+
+export function handleRepairAuditAudioTimingInput(event: Event): void {
+	const input = event.target instanceof HTMLInputElement ? event.target : null;
+	const key = input?.dataset.auditAudioTimingExtra;
+	if (!input || key === undefined || queueingGroup) return;
+	const seconds = Number(input.value);
+	const ms = Number.isFinite(seconds) ? Math.round(seconds * 1000) : 0;
+	if (ms) audioTimingExtra.set(key, ms);
+	else audioTimingExtra.delete(key);
+	// Typing a shift ticks the track, clearing it unticks a track that has nothing else to apply.
+	const [path, id] = key.split("\n");
+	const track = audioTiming?.get(path!)?.tracks.find((candidate) => candidate.id === Number(id));
+	const box = byId("repair-audit-audio-timing").querySelector<HTMLInputElement>(`[data-audit-audio-timing-track="${CSS.escape(key)}"]`);
+	if (ms) audioTimingChosen.add(key);
+	else if (track?.status !== "off") audioTimingChosen.delete(key);
+	if (box) box.checked = audioTimingChosen.has(key);
+	refreshAudioTimingActions();
+}
+
+async function queueAudioSync(): Promise<void> {
+	if (!audit || queueingGroup) return;
+	const currentAudit = audit;
+	const files = chosenAudioTimingFiles();
+	if (!files.length) return;
+	const tracks = files.reduce((sum, file) => sum + file.tracks.length, 0);
+	const replaceTarget = (byId("repair-audit-audio-timing-save-mode") as HTMLSelectElement).value === "existing";
+	const where = replaceTarget ? "The files are rewritten in place." : "New .audio.mkv copies are written next to them.";
+	if (
+		!confirm(
+			`Move ${tracks} audio track${tracks === 1 ? "" : "s"} in ${files.length} file${files.length === 1 ? "" : "s"}?\n\nOnly the timing of the chosen tracks changes. ${where}`,
+		)
+	)
+		return;
+	queueingGroup = true;
+	buttonById("repair-audit-pick-folder-btn").disabled = true;
+	renderAudioTiming();
+	byId("repair-audit-status").textContent = `Validating and queueing changes for ${files.length} file${files.length === 1 ? "" : "s"}...`;
+	try {
+		const result = await syncAudioTiming({ files, replaceTarget });
+		if (audit === currentAudit) {
+			files.forEach((file) => queuedPaths.add(file.path));
+			for (const key of [...audioTimingChosen]) if (files.some((file) => key.startsWith(`${file.path}\n`))) audioTimingChosen.delete(key);
+			byId("repair-audit-status").textContent =
+				`Queued ${result.jobIds.length} job${result.jobIds.length === 1 ? "" : "s"} moving audio tracks. Follow their progress in the job list. Audit again after completion to check the timing again.`;
+		}
+		void update().catch(() => {});
+	} catch (error) {
+		if (audit === currentAudit) byId("repair-audit-status").textContent = errorMessage(error);
+	} finally {
+		queueingGroup = false;
+		buttonById("repair-audit-pick-folder-btn").disabled = false;
+		if (audit === currentAudit) renderAudit();
+	}
+}
+
 const languageNames = (() => {
 	try {
 		return new Intl.DisplayNames(["en"], { type: "language" });
@@ -1144,6 +1474,7 @@ async function loadAudit(options: { path?: string; jobIds?: string[] }, label?: 
 	savingsError = "";
 	byId("repair-audit-overruns").innerHTML = "";
 	resetTiming();
+	resetAudioTiming();
 	byId("repair-audit-languages").innerHTML = "";
 	byId("repair-audit-fonts").innerHTML = "";
 	void loadOriginals();

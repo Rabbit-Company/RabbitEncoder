@@ -6145,9 +6145,14 @@ a.btn {
 }
 
 .audio-tracks-types th:nth-child(2),
-.audio-tracks-types th:nth-child(4) {
+.audio-tracks-types th:nth-child(4),
+.audio-tracks-types th:nth-child(5) {
 	width: 1%;
 	white-space: nowrap;
+}
+
+.audio-tracks-types th[title] {
+	cursor: help;
 }
 
 .audio-tracks-types td {

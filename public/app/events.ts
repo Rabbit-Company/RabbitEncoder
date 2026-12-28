@@ -292,6 +292,9 @@ import {
 	handleRepairAuditTimingClick,
 	handleRepairAuditTimingChange,
 	handleRepairAuditTimingInput,
+	handleRepairAuditAudioTimingClick,
+	handleRepairAuditAudioTimingChange,
+	handleRepairAuditAudioTimingInput,
 	handleRepairAuditFontsClick,
 	handleRepairAuditFontsChange,
 	openRepairAuditJobs,
@@ -343,6 +346,9 @@ export function initEventListeners() {
 	byId("repair-audit-timing").addEventListener("click", handleRepairAuditTimingClick);
 	byId("repair-audit-timing").addEventListener("change", handleRepairAuditTimingChange);
 	byId("repair-audit-timing").addEventListener("input", handleRepairAuditTimingInput);
+	byId("repair-audit-audio-timing").addEventListener("click", handleRepairAuditAudioTimingClick);
+	byId("repair-audit-audio-timing").addEventListener("change", handleRepairAuditAudioTimingChange);
+	byId("repair-audit-audio-timing").addEventListener("input", handleRepairAuditAudioTimingInput);
 	byId("repair-audit-languages").addEventListener("click", handleRepairAuditLanguagesClick);
 	byId("repair-audit-languages").addEventListener("change", handleRepairAuditLanguagesChange);
 	byId("repair-audit-fonts").addEventListener("click", handleRepairAuditFontsClick);

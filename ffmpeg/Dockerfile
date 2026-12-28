@@ -13,7 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     pkg-config \
     nasm \
-    yasm \
     cmake \
     meson \
     ninja-build \

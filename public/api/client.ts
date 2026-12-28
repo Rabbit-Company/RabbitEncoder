@@ -37,6 +37,9 @@ import type {
 	ReleaseAudioScan,
 	AudioTracksScan,
 	AudioTrackChoice,
+	AudioTimingFile,
+	AudioTimingReference,
+	AudioTimingSync,
 	RepairBatchPairing,
 	RepairInspection,
 	RepairLayoutTrackPlan,
@@ -362,6 +365,7 @@ export async function fetchAudioTracksScan(options: {
 	targetDir?: string;
 	targets?: string[];
 	choices: Record<string, AudioTrackChoice>;
+	sync: Record<string, string>;
 }): Promise<AudioTracksScan> {
 	const response = await authFetch(`${API}/api/audio-tracks/scan`, {
 		method: "POST",
@@ -376,6 +380,7 @@ export async function fetchAudioTracksScan(options: {
 export async function createAudioTracksJobs(options: {
 	targets: string[];
 	choices: Record<string, AudioTrackChoice>;
+	sync: Record<string, string>;
 	replaceTarget: boolean;
 }): Promise<{ jobIds: string[]; unchanged: number }> {
 	const response = await authFetch(`${API}/api/audio-tracks/jobs`, {
@@ -385,6 +390,31 @@ export async function createAudioTracksJobs(options: {
 	});
 	const data = await response.json();
 	if (!response.ok) throw new Error(data?.error || "Could not queue the audio jobs");
+	return data;
+}
+
+/** How the audio tracks of a few videos line up with their reference track. Nothing is changed. */
+export async function checkAudioTiming(paths: string[], reference: AudioTimingReference, signal?: AbortSignal): Promise<{ files: AudioTimingFile[] }> {
+	const response = await authFetch(`${API}/api/audio-tracks/timing`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ paths, reference }),
+		signal,
+	});
+	const data = await response.json();
+	if (!response.ok) throw new Error(data?.error || "Could not check the audio timing");
+	return data;
+}
+
+/** Queues one job per video that moves the chosen audio tracks. */
+export async function syncAudioTiming(request: AudioTimingSync): Promise<{ jobIds: string[] }> {
+	const response = await authFetch(`${API}/api/audio-tracks/sync-jobs`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(request),
+	});
+	const data = await response.json();
+	if (!response.ok) throw new Error(data?.error || "Could not queue the audio sync");
 	return data;
 }
 

@@ -4,7 +4,7 @@ USER root
 ENV DEBIAN_FRONTEND=noninteractive
 
 ARG SVTAV15FISH_REPO=https://github.com/5fish/SVT-AV1.git
-ARG SVTAV15FISH_REF=v2.3.261114
+ARG SVTAV15FISH_REF=v4.3.270101
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
 	ca-certificates \
@@ -18,7 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	cmake \
 	ninja-build \
 	nasm \
-	yasm \
 	file \
 	binutils \
 	&& rm -rf /var/lib/apt/lists/*

@@ -2283,6 +2283,7 @@
 						<div id="repair-audit-groups" class="repair-audit-groups"></div>
 						<div id="repair-audit-overruns"></div>
 						<div id="repair-audit-timing"></div>
+						<div id="repair-audit-audio-timing"></div>
 						<div id="repair-audit-languages"></div>
 						<div id="repair-audit-fonts"></div>
 						<div id="repair-audit-status" class="repair-subtitle" role="status" aria-live="polite"></div>
@@ -2600,7 +2601,8 @@
 							<h2>Audio Tracks</h2>
 							<div class="repair-subtitle">
 								Give videos the audio an encode with your settings would have, without touching the video. Tracks are encoded to Opus, removed, reordered and
-								renamed as your audio settings say, unless you choose otherwise.
+								renamed as your audio settings say, unless you choose otherwise. A track that is out of sync can be lined up with another track of the same
+								video.
 							</div>
 						</div>
 						<button class="btn-close" id="close-audio-tracks-btn">&times;</button>
@@ -2620,7 +2622,8 @@
 							<button class="btn btn-ghost" id="audio-tracks-scan-btn" type="button" disabled>Read tracks</button>
 							<span
 								>A choice applies to that track in every file, such as the English 5.1 of every episode. Opus already at or under your bitrate is copied instead
-								of encoded again.</span
+								of encoded again. <strong>Line up with</strong> moves a track that is out of sync, such as the Japanese audio, to fit one that is right, such as
+								the English dub.</span
 							>
 						</div>
 						<div id="audio-tracks-error" class="sub-preview-error" style="display: none"></div>

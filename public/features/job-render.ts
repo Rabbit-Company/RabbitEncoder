@@ -395,7 +395,11 @@ export function renderJobCard(job: Job): string {
 	if (job.kind === "subtitles") meta += `<span>Subtitles added, video and audio copied</span>`;
 	if (job.kind === "disc") meta += job.discPlan?.remuxOnly ? `<span>Blu-ray remux only, no encode</span>` : `<span>Blu-ray remux, its encode follows</span>`;
 	if (job.kind === "audio")
-		meta += job.audioTracksPlan ? `<span>Audio tracks redone, video copied</span>` : `<span>Audio added from another release, video copied</span>`;
+		meta += !job.audioTracksPlan
+			? `<span>Audio added from another release, video copied</span>`
+			: (job.audioTracksPlan as { onlySync?: boolean }).onlySync
+				? `<span>Audio tracks lined up, video copied</span>`
+				: `<span>Audio tracks redone, video copied</span>`;
 	if (!isToolJob(job) && job.settings.videoEncode !== "off") {
 		const manual = !ENCODERS[job.settings.encoder]?.usesAutoBoost || job.settings.manualQuality;
 		const rate = manual ? `CRF ${job.settings.manualCrf}, preset ${job.settings.manualPreset}` : `${job.settings.quality}, ${job.settings.finalSpeed}`;

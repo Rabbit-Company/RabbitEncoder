@@ -634,12 +634,65 @@ export interface AudioTracksPlanTrack {
 	isCommentary: boolean;
 	isVisualImpaired: boolean;
 	isHearingImpaired: boolean;
+	/** Lined up with this audio track of the video when the job runs, by the audio both have. */
+	syncTo?: number;
+	/** Moved by this map, as a timing check found it. Wins over `syncTo`. */
+	syncMap?: SubtitleTimeMap;
+	/** Parts of the track left out when it is moved by `syncMap`, in its own time. */
+	syncRemoved?: Array<{ startMs: number; endMs: number }>;
 }
 
 /** Redoes the audio of a video as an encode would: tracks left out are removed, the rest are copied or encoded and reordered. */
 export interface AudioTracksPlan {
 	targetPath: string;
 	tracks: AudioTracksPlanTrack[];
+	replaceTarget: boolean;
+	/** Nothing but the timing of tracks changes, so a video whose tracks already line up is left as it is. */
+	onlySync?: boolean;
+}
+
+/**
+ * - `reference`: the track the others are compared with, taken as correct.
+ * - `synced`: it lines up with the reference.
+ * - `off`: it does not, and moving it by `map` lines it up.
+ * - `unsure`: its audio does not match the reference well enough to tell.
+ */
+export type AudioTimingStatus = "reference" | "synced" | "off" | "unsure";
+
+export interface AudioTimingTrack {
+	/** The mkvmerge track ID. */
+	id: number;
+	language: string;
+	title: string;
+	format: string;
+	status: AudioTimingStatus;
+	/** How to move the track to line up with the reference, when it is off. */
+	map?: SubtitleTimeMap;
+	/** Parts of the track the reference does not have, in the track's own time. */
+	removed?: Array<{ startMs: number; endMs: number }>;
+	/** How well the track matches the reference, 0 to 1, as it is and after moving it. */
+	matchBefore?: number;
+	matchAfter?: number;
+	note?: string;
+}
+
+export interface AudioTimingFile {
+	path: string;
+	/** Audio tracks, empty when the video has fewer than two. */
+	tracks: AudioTimingTrack[];
+	/** Why another track was used when a reference language was asked for. */
+	referenceNote?: string;
+	error?: string;
+}
+
+/** The track taken as correct: track `trackId`, else the first one of `language`, else the first audio track. */
+export interface AudioTimingReference {
+	trackId?: number;
+	language?: string;
+}
+
+export interface AudioTimingSync {
+	files: Array<{ path: string; tracks: Array<{ trackId: number; map: SubtitleTimeMap; removed?: Array<{ startMs: number; endMs: number }> }> }>;
 	replaceTarget: boolean;
 }
 

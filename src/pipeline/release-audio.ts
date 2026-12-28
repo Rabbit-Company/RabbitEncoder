@@ -58,7 +58,7 @@ const KINDS: AudioTrackType[] = ["main", "commentary", "descriptive", "karaoke"]
 const KIND_LABELS: Record<AudioTrackType, string> = { main: "", commentary: "Commentary", descriptive: "Audio Description", karaoke: "Karaoke" };
 const LOSSLESS = /flac|truehd|mlp|pcm|master audio|alac|lossless/i;
 /** A track copied as it is may run this far past the video. A longer one is rebuilt and cut at the video's end. */
-const OVERHANG_MS = 1000;
+export const OVERHANG_MS = 1000;
 const MAX_ADDITIONS = 32;
 
 export interface ReleaseAudioTrack {
@@ -885,7 +885,7 @@ export function buildReleaseAudioMkvmergeArgs(options: {
 	return args;
 }
 
-async function audioFileInfo(path: string, signal?: AbortSignal): Promise<{ sampleRate: number; durationMs: number }> {
+export async function audioFileInfo(path: string, signal?: AbortSignal): Promise<{ sampleRate: number; durationMs: number }> {
 	const result = await run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate:format=duration", "-of", "json", path], {
 		signal,
 	});

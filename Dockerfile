@@ -3,7 +3,7 @@ FROM oven/bun:1 AS builder
 
 WORKDIR /app
 
-COPY package.json ./
+COPY package.json bunfig.toml ./
 RUN bun install
 
 COPY src/ ./src/
@@ -275,8 +275,8 @@ RUN set -eux; \
 
 # regrain measures film grain and writes it into the AV1 encode. It is a static binary
 # and calls the ffmpeg and ffprobe that the entrypoint links into /usr/local/bin.
-ARG REGRAIN_VERSION=0.5.1
-ARG REGRAIN_SHA256=01e02402276a6b8cde4fd3515ef9b29afce37ff9a6881dadf309b9fe7bcf1802
+ARG REGRAIN_VERSION=0.6.0
+ARG REGRAIN_SHA256=3f4105083de7f13c638c8a59fb31b410fec76f5767685b10f7cf8cfab32f7e02
 RUN curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
 	"https://github.com/Rabbit-Company/regrain/releases/download/v${REGRAIN_VERSION}/regrain-v${REGRAIN_VERSION}-linux-x86_64-v2.tar.gz" \
 	-o /tmp/regrain.tar.gz \

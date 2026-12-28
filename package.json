@@ -1,6 +1,6 @@
 {
 	"name": "rabbit-encoder",
-	"version": "8.20.5",
+	"version": "8.21.0",
 	"type": "module",
 	"scripts": {
 		"dev": "bun run --watch src/index.ts",
@@ -8,14 +8,11 @@
 		"test": "bun test"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.5"
-	},
-	"peerDependencies": {
-		"typescript": "^7.0.2"
+		"@types/bun": "^1.5.0"
 	},
 	"dependencies": {
 		"@rabbit-company/blake2b": "^2.1.0",
-		"@rabbit-company/web": "^0.21.0",
-		"@rabbit-company/web-middleware": "^0.21.0"
+		"@rabbit-company/web": "^0.24.0",
+		"@rabbit-company/web-middleware": "^0.24.0"
 	}
 }

@@ -810,6 +810,8 @@ export interface PlannedAudioTrack {
 	position: number | null;
 	trackName: string;
 	isDefault: boolean;
+	/** The track it is lined up with when the job runs. */
+	syncTo?: number;
 }
 
 export interface AudioTracksFilePlan {
@@ -831,6 +833,37 @@ export interface AudioTracksType {
 export interface AudioTracksScan {
 	types: AudioTracksType[];
 	files: AudioTracksFilePlan[];
+}
+
+export type AudioTimingStatus = "reference" | "synced" | "off" | "unsure";
+
+export interface AudioTimingTrack {
+	id: number;
+	language: string;
+	title: string;
+	format: string;
+	status: AudioTimingStatus;
+	map?: SubtitleTimeMap;
+	removed?: Array<{ startMs: number; endMs: number }>;
+	matchBefore?: number;
+	matchAfter?: number;
+	note?: string;
+}
+
+export interface AudioTimingFile {
+	path: string;
+	tracks: AudioTimingTrack[];
+	referenceNote?: string;
+	error?: string;
+}
+
+export interface AudioTimingReference {
+	language?: string;
+}
+
+export interface AudioTimingSync {
+	files: Array<{ path: string; tracks: Array<{ trackId: number; map: SubtitleTimeMap; removed?: Array<{ startMs: number; endMs: number }> }> }>;
+	replaceTarget: boolean;
 }
 
 export interface RepairBatchPairing {

@@ -1,0 +1,3 @@
+[install]
+# TypeScript is only a peer dependency of other packages. Bun runs and type checks TypeScript itself.
+peer = false

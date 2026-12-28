@@ -18,7 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	cmake \
 	ninja-build \
 	nasm \
-	yasm \
 	file \
 	binutils \
 	&& rm -rf /var/lib/apt/lists/*

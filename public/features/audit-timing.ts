@@ -47,7 +47,9 @@ export function isIdentityTimeMap(map: SubtitleTimeMap): boolean {
  * in 12 files". The same shift across a release group points at the release,
  * where a single file off on its own is a one-off.
  */
-export function timingPatterns(tracks: Pick<RepairAuditTimingTrack, "language" | "title" | "status" | "map">[]): Array<{ label: string; count: number }> {
+export function timingPatterns(
+	tracks: Array<Pick<RepairAuditTimingTrack, "language" | "title" | "map"> & { status: string }>,
+): Array<{ label: string; count: number }> {
 	const counts = new Map<string, number>();
 	for (const track of tracks) {
 		if (track.status !== "off" || !track.map) continue;
