@@ -120,7 +120,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	librist4 \
 	librsvg2-2 \
 	librubberband3 \
-	libshine3 \
+	libshine4 \
 	libsmbclient0 \
 	libsnappy1v5 \
 	libsoxr0 \
@@ -143,7 +143,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libwebp7 \
 	libwebpmux3 \
 	libx264-165 \
-	libx265-217 \
+	libx265-224 \
 	libxavs2-13 \
 	libxvidcore4 \
 	libzimg2 \
